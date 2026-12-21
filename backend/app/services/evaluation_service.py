@@ -1016,6 +1016,86 @@ def compare_single_numbers(actual, expected, operator):
     return comparisons.get(operator)
 
 
+def compare_range(
+    actual,
+    expected_data,
+    actual_unit=None,
+    expected_unit=None,
+    measurement_type=None,
+):
+    """Evaluate an inclusive numeric range from structured requirement data."""
+
+    if actual is None:
+        return "unknown", "Vendor value is missing for range comparison"
+
+    if not isinstance(expected_data, dict):
+        return "unknown", "Range configuration is missing or invalid"
+
+    if "minimum" not in expected_data or "maximum" not in expected_data:
+        return "unknown", "Range configuration requires minimum and maximum"
+
+    minimum = expected_data["minimum"]
+    maximum = expected_data["maximum"]
+
+    def parse_bound(value):
+        if isinstance(value, bool) or value is None:
+            return None
+        numbers = extract_numbers(value)
+        if len(numbers) != 1:
+            return None
+        return numbers[0]
+
+    minimum_number = parse_bound(minimum)
+    maximum_number = parse_bound(maximum)
+    if minimum_number is None or maximum_number is None:
+        return "unknown", "Range bounds must each contain one numeric value"
+
+    range_unit = expected_data.get("unit") or expected_unit
+    minimum_unit = normalize_unit(range_unit or infer_unit_from_text(minimum))
+    maximum_unit = normalize_unit(range_unit or infer_unit_from_text(maximum))
+
+    if bool(minimum_unit) != bool(maximum_unit):
+        return "unknown", "Range bounds use incompatible units"
+
+    if minimum_unit:
+        minimum_number, common_minimum_unit = convert_to_common_unit(
+            minimum_number, minimum_unit
+        )
+        maximum_number, common_maximum_unit = convert_to_common_unit(
+            maximum_number, maximum_unit
+        )
+        if common_minimum_unit != common_maximum_unit:
+            return "unknown", "Range bounds use incompatible units"
+    elif actual_unit or infer_unit_from_text(actual):
+        return "unknown", "Range unit is missing for a unit-bearing vendor value"
+
+    if minimum_number > maximum_number:
+        return "unknown", "Range minimum exceeds maximum"
+
+    lower_result, lower_explanation = compare_numeric(
+        actual=actual,
+        expected=minimum,
+        operator=">=",
+        actual_unit=actual_unit,
+        expected_unit=minimum_unit,
+        measurement_type=measurement_type,
+    )
+    upper_result, upper_explanation = compare_numeric(
+        actual=actual,
+        expected=maximum,
+        operator="<=",
+        actual_unit=actual_unit,
+        expected_unit=maximum_unit,
+        measurement_type=measurement_type,
+    )
+
+    if "unknown" in {lower_result, upper_result}:
+        return "unknown", f"Range comparison is indeterminate: {lower_explanation}; {upper_explanation}"
+    if lower_result == "pass" and upper_result == "pass":
+        return "pass", f"Vendor value {actual} is within the inclusive configured range."
+    return "fail", f"Vendor value {actual} is outside the inclusive configured range."
+
+
 def compare_compound(actual, expected_data):
     """
     Evaluate independently verifiable components of a
@@ -1323,6 +1403,15 @@ def evaluate_requirement(requirement, extracted_fields):
         expected_unit=expected_unit,
         measurement_type=requirement.value_type,
     )
+
+    elif comparison_method == "range":
+        result, explanation = compare_range(
+            actual=actual_value,
+            expected_data=requirement.expected_value_data,
+            actual_unit=actual_unit,
+            expected_unit=expected_unit,
+            measurement_type=requirement.value_type,
+        )
 
     elif comparison_method == "boolean":
         result, explanation = compare_text(

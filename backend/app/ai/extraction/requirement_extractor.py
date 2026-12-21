@@ -349,7 +349,11 @@ Choose EXACTLY one of these supported values:
 
 7. "range"
    Use for requirements with minimum and maximum
-   boundaries.
+   boundaries. Store the inclusive numeric bounds in
+   expected_value_data using this structure:
+   {"minimum": 10, "maximum": 40, "unit": "C"}.
+   The unit may be null when the values are unitless.
+   Both minimum and maximum are required.
 
 8. "compound"
    Use when one requirement contains multiple

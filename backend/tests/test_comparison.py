@@ -8,6 +8,7 @@ from app.services.evaluation_service import (
     evaluate_requirement,
     infer_unit_from_text,
     get_actual_unit,
+    compare_range,
 )
 from app.services.normalization_service import normalize_unit
 
@@ -79,6 +80,115 @@ def test_unit_conversion():
     )
 
     assert result == "pass"
+
+
+@pytest.mark.parametrize(
+    "actual, expected_result",
+    [
+        (10, "pass"),
+        (20, "pass"),
+        (15, "pass"),
+        (9, "fail"),
+        (21, "fail"),
+    ],
+)
+def test_inclusive_range_comparison(actual, expected_result):
+    result, _ = compare_range(
+        actual,
+        {"minimum": 10, "maximum": 20},
+    )
+
+    assert result == expected_result
+
+
+def test_range_comparison_missing_vendor_value_is_unknown():
+    result, _ = compare_range(
+        None,
+        {"minimum": 10, "maximum": 20},
+    )
+
+    assert result == "unknown"
+
+
+def test_range_comparison_unit_mismatch_is_unknown():
+    result, explanation = compare_range(
+        15,
+        {"minimum": 10, "maximum": 20, "unit": "GB"},
+        actual_unit="cm",
+    )
+
+    assert result == "unknown"
+    assert "Unit mismatch" in explanation
+
+
+@pytest.mark.parametrize(
+    "range_data",
+    [
+        None,
+        [],
+        {"minimum": 10},
+        {"maximum": 20},
+        {"minimum": "ten", "maximum": 20},
+        {"minimum": 21, "maximum": 20},
+    ],
+)
+def test_invalid_or_incomplete_range_is_unknown(range_data):
+    result, _ = compare_range(15, range_data)
+
+    assert result == "unknown"
+
+
+def test_range_comparison_is_used_by_requirement_evaluator():
+    requirement = SimpleNamespace(
+        id=301,
+        name="Temperature range",
+        concept="temperature",
+        expected_value="10 to 20 cm",
+        expected_value_data={
+            "minimum": 10,
+            "maximum": 20,
+            "unit": "cm",
+        },
+        unit="cm",
+        value_type="range",
+        comparison_method="range",
+        operator=None,
+        evidence_required=False,
+    )
+    field = SimpleNamespace(
+        id=401,
+        field_name="temperature",
+        extracted_value="15 cm",
+        normalized_value="150",
+        normalized_unit="mm",
+        unit="cm",
+        measurement_type="dimensions",
+        evidence_text="Temperature: 15 cm",
+        verification_status="pending",
+    )
+
+    outcome = evaluate_requirement(requirement, [field])
+
+    assert outcome["result"] == "pass"
+
+
+def test_range_requirement_without_vendor_evidence_is_unknown():
+    requirement = SimpleNamespace(
+        id=302,
+        name="Temperature range",
+        concept="temperature",
+        expected_value="10 to 20",
+        expected_value_data={"minimum": 10, "maximum": 20},
+        unit=None,
+        value_type="range",
+        comparison_method="range",
+        operator=None,
+        evidence_required=False,
+    )
+
+    outcome = evaluate_requirement(requirement, [])
+
+    assert outcome["result"] == "unknown"
 
 
 # ============================================================
