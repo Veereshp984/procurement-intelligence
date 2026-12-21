@@ -660,7 +660,7 @@ def extract_required_terms(value):
 
     # Remove common connecting words.
     text = re.sub(
-        r"\b(and|or|the|with|including|required|support)\b",
+        r"\b(and|or|the|with|including|required)\b",
         " ",
         text
     )
@@ -729,7 +729,7 @@ def find_negated_required_terms(actual, expected):
             continue
 
         previous = actual_tokens[max(0, index - 2):index]
-        following = actual_tokens[index + 1:index + 3]
+        following = actual_tokens[index + 1:index + 4]
 
         # Examples: "not comprehensive", "without onsite"
         if previous and previous[-1] in {
@@ -744,6 +744,13 @@ def find_negated_required_terms(actual, expected):
         if following and following[0] in {
             "excluded", "unavailable", "unsupported",
         }:
+            negated_terms.add(token)
+            continue
+
+        if any(
+            following[position:position + 2] in (["not", "available"], ["not", "included"], ["not", "supported"], ["not", "provided"])
+            for position in range(max(0, len(following) - 1))
+        ):
             negated_terms.add(token)
             continue
 
@@ -803,27 +810,71 @@ def compare_text(actual, expected, operator):
 
     # Exact text comparison.
     if operator in ("=", "==", "semantic_equivalent"):
+        negated_terms = find_negated_required_terms(actual, expected)
+        if negated_terms:
+            return (
+                "fail",
+                "Vendor explicitly contradicts required terms: "
+                + ", ".join(sorted(negated_terms)),
+            )
+
         if expected_text in actual_text:
             return (
                 "pass",
                 "Vendor's textual offer matches the requirement"
             )
 
-        return (
-            "fail",
-            "Vendor's textual offer does not match the requirement"
+        actual_codes = re.findall(
+            r"\b([a-z]+)(\d+[a-z0-9]*)\b", actual_text
         )
+        expected_codes = re.findall(
+            r"\b([a-z]+)(\d+[a-z0-9]*)\b", expected_text
+        )
+        actual_words = set(actual_text.split())
+        expected_words = set(expected_text.split())
+        code_words = {
+            prefix + suffix
+            for prefix, suffix in actual_codes + expected_codes
+        }
+        shared_context = (actual_words & expected_words) - code_words
 
-    elif operator == "!=":
-        if expected_text not in actual_text:
+        if (
+            actual_codes
+            and len(actual_codes) == len(expected_codes)
+            and shared_context
+            and all(
+                actual_prefix == expected_prefix
+                for (actual_prefix, _), (expected_prefix, _) in zip(
+                    actual_codes, expected_codes
+                )
+            )
+            and any(
+                actual_code != expected_code
+                for (_, actual_code), (_, expected_code) in zip(
+                    actual_codes, expected_codes
+                )
+            )
+        ):
             return (
-                "pass",
-                "Vendor's textual offer differs from the requirement"
+                "fail",
+                "Vendor evidence specifies a different model identifier",
             )
 
         return (
-            "fail",
-            "Vendor's textual offer matches the excluded value"
+            "unknown",
+            "Vendor evidence does not establish the expected text"
+        )
+
+    elif operator == "!=":
+        if expected_text in actual_text:
+            return (
+                "fail",
+                "Vendor's textual offer matches the excluded value"
+            )
+
+        return (
+            "pass",
+            "Vendor's textual offer differs from the requirement"
         )
 
     # Required-term comparison.

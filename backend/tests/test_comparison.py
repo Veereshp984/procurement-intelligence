@@ -38,6 +38,84 @@ def test_processor_mismatch():
     assert result == "fail"
 
 
+def test_text_exact_match_passes():
+    result, _ = compare_text(
+        "ISO certified by the manufacturer",
+        "ISO certified",
+        "=",
+    )
+
+    assert result == "pass"
+
+
+def test_text_semantic_equivalent_uses_existing_phrase_match():
+    result, _ = compare_text(
+        "ISO certified by the manufacturer",
+        "ISO certified",
+        "semantic_equivalent",
+    )
+
+    assert result == "pass"
+
+
+def test_text_explicit_contradiction_fails():
+    result, explanation = compare_text(
+        "Onsite support is not available",
+        "onsite support",
+        "=",
+    )
+
+    assert result == "fail"
+    assert "contradicts" in explanation
+
+
+def test_text_missing_evidence_is_unknown():
+    result, _ = compare_text(None, "onsite support", "=")
+
+    assert result == "unknown"
+
+
+def test_text_partial_evidence_is_unknown():
+    result, explanation = compare_text(
+        "Onsite service is available",
+        "onsite support",
+        "contains",
+    )
+
+    assert result == "unknown"
+    assert "support" in explanation
+
+
+def test_text_ambiguous_evidence_is_unknown():
+    result, _ = compare_text(
+        "Support may be available on request",
+        "onsite support",
+        "semantic_equivalent",
+    )
+
+    assert result == "unknown"
+
+
+def test_text_not_equal_fails_when_excluded_text_is_present():
+    result, _ = compare_text(
+        "ISO certified",
+        "ISO certified",
+        "!=",
+    )
+
+    assert result == "fail"
+
+
+def test_text_not_equal_passes_when_excluded_text_is_absent():
+    result, _ = compare_text(
+        "Vendor offers a different certification",
+        "ISO certified",
+        "!=",
+    )
+
+    assert result == "pass"
+
+
 # ============================================================
 # 2. NUMERIC COMPARISON TESTS
 # ============================================================
