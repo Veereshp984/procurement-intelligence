@@ -32,8 +32,8 @@ UNIT_ALIASES = {
     "yrs": "years",
     "working day": "working_days",
     "working days": "working_days",
-    "business day": "working_days",
-    "business days": "working_days",
+    "business day": "business_days",
+    "business days": "business_days",
 
     # Dimensions
     "mm": "mm",
@@ -205,25 +205,50 @@ def normalize_capacity(value, unit):
 def normalize_duration(value, unit):
     text = str(value).strip().lower() if value is not None else ""
 
-    # Prefer explicit units found in the original extracted value.
-    # Business/working days must never become calendar days.
-    if re.search(r"\b(?:business|working)[\s-]+days?\b", text):
-        normalized_unit = "working_days"
+    duration_units = (
+        r"business[\s-]+days?|working[\s-]+days?|"
+        r"calendar[\s-]+days?|days?|weeks?|months?|years?"
+    )
+    duration_matches = re.findall(
+        rf"(?<![\w.])([-+]?\d[\d,]*(?:\.\d+)?)\s*({duration_units})\b",
+        text,
+        flags=re.IGNORECASE,
+    )
 
-    elif re.search(r"\bcalendar[\s-]+days?\b", text):
-        normalized_unit = "days"
-
-    else:
-        normalized_unit = normalize_unit(unit)
-
-    # "Next business day" represents one working day.
-    if re.search(r"\bnext[\s-]+business[\s-]+day\b", text):
+    # A next-business-day commitment is an explicit one-day duration,
+    # unless another duration in the same field makes the target ambiguous.
+    next_business_matches = re.findall(
+        r"\bnext[\s-]+business[\s-]+day\b", text
+    )
+    if next_business_matches and (duration_matches or len(next_business_matches) > 1):
+        return None
+    if next_business_matches:
         numeric_value = 1
-        normalized_unit = "working_days"
+        normalized_unit = "business_days"
+    elif len(duration_matches) == 1:
+        raw_number, raw_unit = duration_matches[0]
+        numeric_value = float(raw_number.replace(",", ""))
+        normalized_unit = normalize_unit(raw_unit)
+    elif duration_matches:
+        # Multiple duration values need interpretation that this layer
+        # cannot safely infer (for example, a duration range).
+        return None
     else:
+        # A bare scalar is safe only when its unit is supplied separately.
+        # Never take the first number from prose containing other quantities.
+        normalized_unit = normalize_unit(unit)
+        if value is None or not re.fullmatch(
+            r"\s*[-+]?\d[\d,]*(?:\.\d+)?\s*", str(value)
+        ):
+            return None
         numeric_value = extract_numeric_value(value)
 
     if numeric_value is None or not normalized_unit:
+        return None
+
+    if normalized_unit not in {
+        "days", "business_days", "working_days", "weeks", "months", "years"
+    }:
         return None
 
     conversions = {
@@ -233,11 +258,11 @@ def normalize_duration(value, unit):
         "years": 365,
     }
 
-    # Keep working days separate from calendar days.
-    if normalized_unit == "working_days":
+    # Keep business/working days separate from calendar days and each other.
+    if normalized_unit in {"business_days", "working_days"}:
         return {
             "normalized_value": clean_number(numeric_value),
-            "unit": "working_days",
+            "unit": normalized_unit,
             "measurement_type": "duration",
         }
 

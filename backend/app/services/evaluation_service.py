@@ -554,7 +554,7 @@ def infer_unit_from_text(value):
 
     patterns = [
     (r"\bworking\s+days?\b", "working_days"),
-    (r"\bbusiness[\s-]+days?\b", "working_days"),
+    (r"\bbusiness[\s-]+days?\b", "business_days"),
     (r"\bcalendar\s+days?\b", "days"),
     (r"\bdays?\b", "days"),
     (r"\byears?\b", "years"),

@@ -298,8 +298,8 @@ def test_compound_mixed_numeric_and_text_components_pass():
 # ============================================================
 
 def test_business_day_normalization():
-    assert normalize_unit("business day") == "working_days"
-    assert normalize_unit("business days") == "working_days"
+    assert normalize_unit("business day") == "business_days"
+    assert normalize_unit("business days") == "business_days"
 
 
 def test_working_day_normalization():
@@ -313,7 +313,7 @@ def test_calendar_day_normalization():
 
 
 def test_business_day_inference():
-    assert infer_unit_from_text("2 business days") == "working_days"
+    assert infer_unit_from_text("2 business days") == "business_days"
 
 
 def test_working_day_inference():
@@ -334,7 +334,7 @@ def test_get_actual_unit_normalizes_stored_unit():
         measurement_type="duration",
     )
 
-    assert get_actual_unit(field) == "working_days"
+    assert get_actual_unit(field) == "business_days"
 
 
 def test_business_days_and_calendar_days_are_not_interchangeable():
@@ -345,6 +345,19 @@ def test_business_days_and_calendar_days_are_not_interchangeable():
         "<=",
         actual_unit="working_days",
         expected_unit="days",
+    )
+
+    assert result == "unknown"
+    assert "Unit mismatch" in explanation
+
+
+def test_business_days_and_working_days_remain_distinct():
+    result, explanation = compare_values(
+        2,
+        2,
+        "<=",
+        actual_unit="business_days",
+        expected_unit="working_days",
     )
 
     assert result == "unknown"
