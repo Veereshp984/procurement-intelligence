@@ -1,5 +1,6 @@
 
 import re
+from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 
 from sqlalchemy.orm import Session
@@ -104,6 +105,15 @@ FIELD_SYNONYMS = {
         "dimensions", "size",
     },
 }
+
+# Vendor extraction scores below 0.60 are labeled weak evidence. Scores from
+# 0.60 through 0.79 remain eligible, but conflicting tied candidates are
+# unresolved by select_primary_candidate(). Missing confidence preserves the
+# prior behavior for legacy records.
+MIN_EXTRACTION_CONFIDENCE = 0.60
+
+# This is a field-name relevance threshold, separate from extraction confidence.
+MIN_CANDIDATE_RELEVANCE = 0.60
 
 def get_field_aliases(name: str) -> set[str]:
     normalized = normalize_name(name)
@@ -290,8 +300,11 @@ def find_extracted_candidates(requirement, extracted_fields):
         match_role = None
 
         if field_name in search_aliases:
-            best_score = 1.0
-            match_type = "exact_alias"
+            is_direct_name_match = field_name in requirement_names
+            best_score = 1.0 if is_direct_name_match else 0.95
+            match_type = (
+                "exact_name" if is_direct_name_match else "exact_alias"
+            )
             match_role = "primary"
 
         else:
@@ -322,7 +335,7 @@ def find_extracted_candidates(requirement, extracted_fields):
                     match_type = "name_similarity"
                     match_role = "supporting"
 
-        if best_score >= 0.60:
+        if best_score >= MIN_CANDIDATE_RELEVANCE:
             candidates.append({
                 "field": field,
                 "score": round(best_score, 3),
@@ -336,6 +349,163 @@ def find_extracted_candidates(requirement, extracted_fields):
     )
 
     return candidates
+
+
+def select_primary_candidate(candidates):
+    """Select a clear primary candidate or report unresolved ambiguity."""
+
+    primary_candidates = [
+        candidate
+        for candidate in candidates
+        if candidate["match_role"] == "primary"
+    ]
+
+    reliable_candidates = []
+    for candidate in primary_candidates:
+        confidence = getattr(candidate["field"], "confidence_score", None)
+        if confidence is None:
+            reliable_candidates.append(candidate)
+            continue
+
+        try:
+            confidence = float(confidence)
+        except (TypeError, ValueError):
+            continue
+
+        if (
+            0 <= confidence <= 1
+            and confidence >= MIN_EXTRACTION_CONFIDENCE
+        ):
+            reliable_candidates.append(candidate)
+
+    if not reliable_candidates:
+        if primary_candidates:
+            return None, "Matching vendor evidence has low extraction confidence."
+        return None, "No matching primary vendor evidence was found."
+
+    best_score = max(candidate["score"] for candidate in reliable_candidates)
+    best_candidates = [
+        candidate
+        for candidate in reliable_candidates
+        if candidate["score"] == best_score
+    ]
+
+    if len(best_candidates) > 1:
+        signatures = {
+            (
+                normalize_candidate_value(
+                    candidate_value(candidate["field"])
+                ),
+                normalize_unit(
+                    getattr(candidate["field"], "normalized_unit", None)
+                    or getattr(candidate["field"], "unit", None)
+                ),
+                normalize_name(
+                    getattr(candidate["field"], "measurement_type", None)
+                ),
+            )
+            for candidate in best_candidates
+        }
+
+        if len(signatures) > 1:
+            return (
+                None,
+                "Equally relevant vendor fields contain conflicting values.",
+            )
+
+    best_candidates.sort(
+        key=lambda candidate: (
+            confidence_sort_value(
+                getattr(candidate["field"], "confidence_score", None)
+            ),
+            normalize_name(
+                getattr(candidate["field"], "field_name", None)
+            ),
+            normalize_text(
+                getattr(candidate["field"], "evidence_text", None)
+            ),
+            normalize_candidate_value(
+                candidate_value(candidate["field"])
+            ),
+            getattr(candidate["field"], "id", 0) or 0,
+        )
+    )
+    return best_candidates[0]["field"], None
+
+
+def candidate_value(field):
+    normalized_value = getattr(field, "normalized_value", None)
+    measurement_type = normalize_name(
+        getattr(field, "measurement_type", None)
+    )
+    if is_valid_normalized_candidate_value(
+        normalized_value, measurement_type
+    ):
+        return normalized_value
+    return getattr(field, "extracted_value", None)
+
+
+def is_valid_normalized_candidate_value(value, measurement_type):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return False
+
+    if isinstance(value, bool):
+        return False
+
+    if isinstance(value, (float, Decimal)):
+        try:
+            if not Decimal(str(value)).is_finite():
+                return False
+        except InvalidOperation:
+            return False
+
+    numeric_measurement_types = {
+        "numeric", "range", "duration", "capacity", "quantity", "rate",
+        "dimensions", "weight", "frequency", "power", "monetary",
+        "percentage",
+    }
+    if measurement_type in numeric_measurement_types:
+        return normalize_candidate_value(value)[0] == "number"
+
+    return True
+
+
+def normalize_candidate_value(value):
+    """Canonicalize bare numeric representations without parsing prose."""
+
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return ("missing", None)
+
+    if isinstance(value, bool):
+        return ("boolean", value)
+
+    numeric_string_pattern = (
+        r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+    )
+    if isinstance(value, str) and not re.fullmatch(
+        numeric_string_pattern, value.strip()
+    ):
+        return ("text", " ".join(value.split()).casefold())
+
+    if isinstance(value, (str, int, float, Decimal)):
+        try:
+            number = Decimal(str(value).strip())
+        except InvalidOperation:
+            return ("text", " ".join(str(value).split()).casefold())
+
+        if number.is_finite():
+            return ("number", number.normalize())
+
+    return ("text", " ".join(str(value).split()).casefold())
+
+
+def confidence_sort_value(confidence):
+    if confidence is None:
+        return (1, 0.0)
+    try:
+        return (0, -float(confidence))
+    except (TypeError, ValueError):
+        return (1, 0.0)
 
 
 def get_field_aliases(name: str) -> set[str]:
@@ -1340,25 +1510,16 @@ def evaluate_requirement(requirement, extracted_fields):
         extracted_fields,
     )
 
-    primary_candidates = [
-        candidate
-        for candidate in candidates
-        if candidate["match_role"] == "primary"
-    ]
+    primary, selection_issue = select_primary_candidate(candidates)
 
-    if not primary_candidates:
+    if primary is None:
         return {
             "result": "unknown",
             "actual_value": None,
-            "explanation": (
-                "No matching primary vendor evidence was found "
-                "for this requirement."
-            ),
+            "explanation": selection_issue,
             "evidence_text": None,
             "extracted_data_id": None,
         }
-
-    primary = primary_candidates[0]["field"]
 
     actual_value = get_actual_value(primary)
     actual_unit = get_actual_unit(primary)
