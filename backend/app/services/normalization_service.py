@@ -198,7 +198,7 @@ def normalize_capacity(value, unit):
 
 # --------------------------------------------------
 # DURATION NORMALIZATION
-# Canonical unit: days
+# Weeks normalize to calendar days; months and years retain their units.
 # --------------------------------------------------
 
 
@@ -251,21 +251,17 @@ def normalize_duration(value, unit):
     }:
         return None
 
-    conversions = {
-        "days": 1,
-        "weeks": 7,
-        "months": 30,
-        "years": 365,
-    }
-
-    # Keep business/working days separate from calendar days and each other.
-    if normalized_unit in {"business_days", "working_days"}:
+    # Keep business/working days and month/year units distinct.
+    if normalized_unit in {
+        "business_days", "working_days", "months", "years"
+    }:
         return {
             "normalized_value": clean_number(numeric_value),
             "unit": normalized_unit,
             "measurement_type": "duration",
         }
 
+    conversions = {"days": 1, "weeks": 7}
     if normalized_unit not in conversions:
         return None
 

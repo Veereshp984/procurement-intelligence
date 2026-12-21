@@ -11,6 +11,8 @@ from app.services.evaluation_service import (
     compare_range,
     evidence_supports_extracted_value,
     extract_evidence_numeric_measurements,
+    extract_duration_number,
+    compare_numeric,
     _serialize_requirement_result,
     calculate_category_scores,
     calculate_overall_score,
@@ -1315,6 +1317,100 @@ def test_get_actual_unit_normalizes_stored_unit():
     )
 
     assert get_actual_unit(field) == "business_days"
+
+
+@pytest.mark.parametrize(
+    "historical_value, original_value, original_unit, expected_value, expected_unit",
+    [
+        ("180", "6 months", "months", "6 months", "months"),
+        ("180", "6 months", "days", "6 months", "months"),
+        ("365", "1", "years", "1", "years"),
+    ],
+)
+def test_historical_month_year_values_use_original_unit_and_value(
+    historical_value, original_value, original_unit, expected_value, expected_unit
+):
+    field = SimpleNamespace(
+        extracted_value=original_value,
+        normalized_value=historical_value,
+        unit=original_unit,
+        normalized_unit="days",
+        measurement_type="duration",
+        field_name="warranty_duration",
+    )
+
+    assert get_actual_value(field) == expected_value
+    assert get_actual_unit(field) == expected_unit
+
+
+@pytest.mark.parametrize(
+    "actual, expected, actual_unit, expected_unit",
+    [
+        ("6 months", "6 months", "months", "months"),
+        ("1 year", "1 year", "years", "years"),
+    ],
+)
+def test_months_compare_with_months_and_years_with_years(
+    actual, expected, actual_unit, expected_unit
+):
+    result, _ = compare_numeric(
+        actual, expected, "==", actual_unit, expected_unit,
+        measurement_type="duration",
+    )
+
+    assert result == "pass"
+
+
+@pytest.mark.parametrize(
+    "actual, expected, actual_unit, expected_unit",
+    [
+        ("6 months", "180 days", "months", "days"),
+        ("6 months", "1 year", "months", "years"),
+    ],
+)
+def test_months_do_not_convert_to_days_or_years(
+    actual, expected, actual_unit, expected_unit
+):
+    result, explanation = compare_numeric(
+        actual, expected, "==", actual_unit, expected_unit,
+        measurement_type="duration",
+    )
+
+    assert result == "unknown"
+    assert "Unit mismatch" in explanation
+
+
+def test_weeks_and_calendar_days_remain_comparable():
+    result, _ = compare_numeric(
+        "2 weeks", "14 days", "==", "weeks", "days",
+        measurement_type="duration",
+    )
+
+    assert result == "pass"
+
+
+def test_multiple_duration_expressions_are_ambiguous():
+    value = "Response within 2 months and final resolution within 1 year."
+
+    assert extract_duration_number(value) is None
+    result, _ = compare_numeric(
+        value, "6 months", "==", "months", "months",
+        measurement_type="duration",
+    )
+    assert result == "unknown"
+
+
+def test_ambiguous_duration_text_does_not_fall_back_to_one_unrelated_number():
+    result, _ = compare_numeric(
+        "Next business day or the next business day; ticket 7",
+        "1 business day",
+        "==",
+        "business_days",
+        "business_days",
+        measurement_type="duration",
+    )
+
+    assert result == "unknown"
 
 
 def test_business_days_and_calendar_days_are_not_interchangeable():

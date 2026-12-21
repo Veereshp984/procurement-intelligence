@@ -636,7 +636,7 @@ def extract_duration_number(value):
         flags=re.IGNORECASE,
     )
 
-    if not matches:
+    if len(matches) != 1:
         return None
 
     return float(matches[0][0])
@@ -795,17 +795,9 @@ def convert_to_common_unit(value, unit):
     if unit in dimension_factors:
         converted_value = round(value * dimension_factors[unit], 10)
         return converted_value, "mm"
-    # Duration -> days
-    #
-    # Working days and calendar days are deliberately
-    # kept separate because they are not interchangeable.
-
-    duration_factors = {
-        "days": 1,
-        "weeks": 7,
-        "years": 365,
-        "months": 30,
-    }
+    # Weeks and calendar days share a common unit. Month/year durations
+    # retain their original units because their lengths are not fixed.
+    duration_factors = {"days": 1, "weeks": 7}
 
     if unit in duration_factors:
         return value * duration_factors[unit], "days"
@@ -1111,19 +1103,18 @@ def compare_numeric(
     # Duration comparison: extract the number associated with
     # the duration unit, not unrelated numbers such as percentages.
     if measurement_type == "duration":
-        actual_number = extract_duration_number(actual)
-        expected_number = extract_duration_number(expected)
+        def duration_number_or_plain_scalar(value):
+            number = extract_duration_number(value)
+            if number is not None:
+                return number
 
-        # Normalized values may already be plain numbers.
-        if actual_number is None:
-            actual_numbers = extract_numbers(actual)
-            if len(actual_numbers) == 1:
-                actual_number = actual_numbers[0]
+            text = str(value).strip() if value is not None else ""
+            if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", text):
+                return float(text)
+            return None
 
-        if expected_number is None:
-            expected_numbers = extract_numbers(expected)
-            if len(expected_numbers) == 1:
-                expected_number = expected_numbers[0]
+        actual_number = duration_number_or_plain_scalar(actual)
+        expected_number = duration_number_or_plain_scalar(expected)
 
         if actual_number is None or expected_number is None:
             return "unknown", "Duration values could not be extracted"
@@ -1444,6 +1435,15 @@ def get_actual_value(field):
         (field.measurement_type or "").lower()
     )
 
+    if measurement_type == "duration":
+        source_unit = normalize_unit(
+            infer_unit_from_text(field.extracted_value) or field.unit
+        )
+        if source_unit in {"months", "years"}:
+            # Historical rows may store a fixed-day normalized value. Use the
+            # original value for month/year fields rather than mislabeling it.
+            return field.extracted_value
+
     if (
         field.normalized_value is not None
         and measurement_type in {
@@ -1469,6 +1469,16 @@ def get_actual_unit(field):
     # This prevents stale database metadata from overriding
     # clearly stated business/working/calendar days.
     inferred_unit = infer_unit_from_text(field.extracted_value)
+
+    if (field.measurement_type or "").lower() == "duration":
+        source_unit = normalize_unit(inferred_unit or field.unit)
+        if source_unit in {"months", "years"}:
+            return source_unit
+
+        # For canonicalized week/day values, use the unit paired with the
+        # normalized numeric value (for example, 2 weeks -> 14 days).
+        if field.normalized_unit:
+            return normalize_unit(field.normalized_unit)
 
     if inferred_unit:
         return normalize_unit(inferred_unit)
