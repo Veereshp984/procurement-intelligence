@@ -1,0 +1,1987 @@
+
+import re
+from difflib import SequenceMatcher
+
+from sqlalchemy.orm import Session
+
+from app.models.analysis_session import AnalysisSession
+from app.models.session_vendor import SessionVendor
+from app.models.document import Document
+from app.models.procurement_requirement import ProcurementRequirement
+from app.models.extracted_vendor_data import ExtractedVendorData
+from app.models.requirement_evaluations import Evaluation
+from app.models.requirement_evaluation import RequirementEvaluation
+from app.services.normalization_service import normalize_unit
+
+# ============================================================
+# 1. GENERAL TEXT AND FIELD MATCHING UTILITIES
+# ============================================================
+
+def normalize_name(value: str | None) -> str:
+    if not value:
+        return ""
+
+    value = value.lower().strip()
+    value = re.sub(r"[^a-z0-9]+", "_", value)
+
+    return value.strip("_")
+
+
+def normalize_text(value: str | None) -> str:
+    if not value:
+        return ""
+
+    value = str(value).lower().strip()
+    value = re.sub(r"[^a-z0-9]+", " ", value)
+
+    return " ".join(value.split())
+
+
+# Generic aliases. These describe common procurement concepts,
+# not a specific product category.
+
+FIELD_SYNONYMS = {
+    "quantity": {
+        "quantity", "order_quantity", "number_of_units",
+        "units_offered", "quantity_offered",
+    },
+    "price": {
+        "price", "unit_price", "price_per_unit",
+        "per_unit_price", "item_price", "cost",
+    },
+    "total_amount": {
+        "total_amount", "total_price", "grand_total",
+        "quotation_amount",
+    },
+    "delivery_duration": {
+        "delivery_duration",
+        "delivery_deadline",
+        "delivery_period",
+        "delivery_time",
+        "lead_time",
+    },
+    "installation_completion_time": {
+        "installation_completion_time",
+        "installation_completion_period",
+        "installation_time",
+        "installation_period",
+        "installation_commissioning_period",
+        "installation_commissioning",
+        "commissioning_period",
+    },
+    "warranty_duration": {
+        "warranty", "warranty_duration",
+        "warranty_period", "warranty_term",
+    },
+    "payment_terms": {
+        "payment_terms", "payment_conditions",
+        "payment_schedule",
+    },
+    "duration": {
+        "duration", "period", "time",
+    },
+    "response_time": {
+        "response_time", "warranty_response_time",
+        "support_response_time",
+    },
+    "resolution_time": {
+        "resolution_time", "warranty_resolution_time",
+        "issue_resolution_time",
+    },
+    "capacity": {
+        "capacity", "storage_capacity", "memory_capacity",
+    },
+    "weight": {
+        "weight", "mass",
+    },
+    "payment_terms": {
+    "payment_terms",
+    "payment_conditions",
+    "payment_schedule",
+    "payment_deadline",
+},
+    "dimensions": {
+        "dimensions", "size",
+    },
+}
+
+def get_field_aliases(name: str) -> set[str]:
+    normalized = normalize_name(name)
+    aliases = {normalized}
+
+    for canonical, synonyms in FIELD_SYNONYMS.items():
+        if normalized == canonical or normalized in synonyms:
+            aliases.update(synonyms)
+            aliases.add(canonical)
+
+    return aliases
+
+
+def is_measurement_compatible(requirement, field) -> bool:
+    requirement_type = (
+        getattr(requirement, "value_type", None) or "text"
+    ).lower()
+
+    measurement_type = (
+        getattr(field, "measurement_type", None) or ""
+    ).lower()
+
+    compatibility = {
+        "numeric": {
+            "capacity", "quantity", "rate", "dimensions",
+            "weight", "frequency", "power",
+            "monetary", "percentage", "specification",
+        },
+        "duration": {"duration", "specification"},
+        "boolean": {"specification"},
+        "text": {"specification", ""},
+        "set": {"specification"},
+        "range": {
+            "capacity", "quantity", "rate", "dimensions",
+            "weight", "frequency", "power", "duration",
+            "monetary", "percentage", "specification",
+        },
+        "compound": {"specification", "dimensions"},
+        "structured": {"specification"},
+    }
+
+    allowed_types = compatibility.get(requirement_type)
+
+    if not allowed_types:
+        return True
+
+    return measurement_type in allowed_types
+
+def find_extracted_field(requirement, extracted_fields):
+    requirement_concept = normalize_name(
+        getattr(requirement, "concept", None)
+    )
+    requirement_name = normalize_name(requirement.name)
+
+    search_names = [
+        name for name in (requirement_concept, requirement_name)
+        if name
+    ]
+
+    aliases = set()
+
+    for name in search_names:
+        aliases.update(get_field_aliases(name))
+
+    best_field = None
+    best_score = 0.0
+
+    for field in extracted_fields:
+        field_name = normalize_name(field.field_name)
+
+        if not field_name:
+            continue
+
+        # Prevent matching semantically different concepts.
+        requirement_tokens = set(
+            "_".join(search_names).split("_")
+        )
+        field_tokens = set(field_name.split("_"))
+
+        if (
+            ("response" in requirement_tokens and "resolution" in field_tokens)
+            or ("resolution" in requirement_tokens and "response" in field_tokens)
+        ):
+            continue
+        if not field_name:
+            continue
+
+        if not is_measurement_compatible(requirement, field):
+            continue
+
+        if field_name in aliases:
+            return field
+
+        field_tokens = set(field_name.split("_"))
+
+        for search_name in search_names:
+            search_tokens = set(search_name.split("_"))
+
+            if not search_tokens or not field_tokens:
+                continue
+
+            overlap = len(search_tokens & field_tokens)
+
+            token_score = overlap / max(
+                len(search_tokens),
+                len(field_tokens),
+            )
+
+            fuzzy_score = SequenceMatcher(
+                None,
+                search_name,
+                field_name,
+            ).ratio()
+
+            score = max(token_score, fuzzy_score)
+
+            if score > best_score:
+                best_score = score
+                best_field = field
+
+    if best_score >= 0.78:
+        return best_field
+
+    return None
+
+def find_extracted_candidates(requirement, extracted_fields):
+    """
+    Retrieve relevant extracted fields without making evaluation decisions.
+    """
+
+    requirement_names = [
+        normalize_name(getattr(requirement, "concept", None)),
+        normalize_name(getattr(requirement, "name", None)),
+    ]
+
+    requirement_names = list(dict.fromkeys(
+        name for name in requirement_names if name
+    ))
+
+    if not requirement_names:
+        return []
+
+    search_aliases = set()
+
+    for name in requirement_names:
+        search_aliases.update(get_field_aliases(name))
+
+    # Generic words alone cannot establish semantic relevance.
+    generic_tokens = {
+        "warranty", "vendor", "product", "information",
+        "details", "specification", "requirement",
+    }
+
+    requirement_tokens = set(
+        token
+        for name in requirement_names
+        for token in name.split("_")
+    )
+
+    candidates = []
+
+    for field in extracted_fields:
+        field_name = normalize_name(field.field_name)
+
+        if not field_name:
+            continue
+        # Reject fields with incompatible measurement types.
+        if not is_measurement_compatible(requirement, field):
+            continue
+
+        field_tokens = set(field_name.split("_"))
+
+        # Keep distinct concepts separate.
+        if (
+            ("response" in requirement_tokens and "resolution" in field_tokens)
+            or ("resolution" in requirement_tokens and "response" in field_tokens)
+            or ("coverage" in requirement_tokens and
+                {"response", "resolution"} & field_tokens)
+        ):
+            continue
+
+        best_score = 0.0
+        match_type = None
+        match_role = None
+
+        if field_name in search_aliases:
+            best_score = 1.0
+            match_type = "exact_alias"
+            match_role = "primary"
+
+        else:
+            for name in requirement_names:
+                name_tokens = set(name.split("_"))
+                meaningful_overlap = (
+                    name_tokens & field_tokens
+                ) - generic_tokens
+
+                if not meaningful_overlap:
+                    continue
+
+                overlap_score = (
+                    len(meaningful_overlap)
+                        / max(
+                        len(name_tokens - generic_tokens),
+                        len(field_tokens - generic_tokens),
+                        1,
+                        )
+                    )
+
+                # Use meaningful token overlap for supporting matches.
+                # Fuzzy similarity alone must not establish relevance.
+                score = overlap_score
+
+                if score > best_score:
+                    best_score = score
+                    match_type = "name_similarity"
+                    match_role = "supporting"
+
+        if best_score >= 0.60:
+            candidates.append({
+                "field": field,
+                "score": round(best_score, 3),
+                "match_type": match_type,
+                "match_role": match_role,
+            })
+
+    candidates.sort(
+        key=lambda item: item["score"],
+        reverse=True,
+    )
+
+    return candidates
+
+
+def get_field_aliases(name: str) -> set[str]:
+    normalized = normalize_name(name)
+
+    aliases = {normalized}
+
+    for canonical, synonyms in FIELD_SYNONYMS.items():
+        if normalized == canonical or normalized in synonyms:
+            aliases.update(synonyms)
+            aliases.add(canonical)
+
+    return aliases
+
+# ============================================================
+# 2. NUMBER AND UNIT UTILITIES
+# ============================================================
+
+def extract_numbers(value):
+    """
+    Extract numeric measurement values while ignoring
+    recognizable date expressions.
+
+    Examples:
+        "1200 x 1200 dpi" -> [1200.0, 1200.0]
+        "45 ppm" -> [45.0]
+        "90 days from 21 December 2026" -> [90.0]
+        "Valid until 2026-12-21" -> []
+    """
+
+    if value is None:
+        return []
+
+    text = str(value)
+        # Interpret explicit next-business-day wording as one business day.
+    text = re.sub(
+        r"\bnext[\s-]+business[\s-]+day\b",
+        "1 business day",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    # Remove dates written as DD Month YYYY or DD Mon YYYY.
+    text = re.sub(
+        r"\b\d{1,2}(?:st|nd|rd|th)?\s+"
+        r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|"
+        r"Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+        r"Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|"
+        r"Nov(?:ember)?|Dec(?:ember)?)"
+        r"\s+\d{4}\b",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    # Remove dates written as YYYY-MM-DD or DD/MM/YYYY.
+    text = re.sub(
+        r"\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|"
+        r"\d{1,2}[-/]\d{1,2}[-/]\d{4})\b",
+        " ",
+        text,
+    )
+
+    text = text.replace(",", "")
+
+    matches = re.findall(
+        r"-?\d+(?:\.\d+)?",
+        text,
+    )
+
+    return [float(item) for item in matches]
+
+
+def extract_duration_number(value):
+    """
+    Extract the numeric value associated with a duration unit.
+
+    Examples:
+        "100% within 45 days" -> 45.0
+        "2 business days at Pune" -> 2.0
+        "Next-business-day response" -> 1.0
+        "30 calendar days from PO" -> 30.0
+    """
+
+    if value is None:
+        return None
+
+    text = str(value)
+
+    # Handle next-business-day wording.
+    text = re.sub(
+        r"\bnext[\s-]+business[\s-]+day\b",
+        "1 business day",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    # Remove recognizable dates before extracting durations.
+    cleaned_text = re.sub(
+        r"\b\d{1,2}(?:st|nd|rd|th)?\s+"
+        r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|"
+        r"Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+        r"Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|"
+        r"Nov(?:ember)?|Dec(?:ember)?)"
+        r"\s+\d{4}\b",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    cleaned_text = re.sub(
+        r"\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|"
+        r"\d{1,2}[-/]\d{1,2}[-/]\d{4})\b",
+        " ",
+        cleaned_text,
+    )
+
+    duration_pattern = (
+        r"(-?\d+(?:\.\d+)?)\s*"
+        r"(business[\s-]+days?|working\s+days?|"
+        r"calendar\s+days?|days?|weeks?|months?|years?)"
+    )
+
+    matches = re.findall(
+        duration_pattern,
+        cleaned_text,
+        flags=re.IGNORECASE,
+    )
+
+    if not matches:
+        return None
+
+    return float(matches[0][0])
+
+def extract_number(value):
+    numbers = extract_numbers(value)
+
+    if not numbers:
+        return None
+
+    return numbers[0]
+
+
+# def normalize_unit(unit):
+#     if not unit:
+#         return None
+
+#     unit = str(unit).strip().lower()
+
+#     aliases = {
+#         "inr": "inr",
+#         "₹": "inr",
+#         "rs": "inr",
+#         "rupees": "inr",
+
+#         "ppm": "ppm",
+#         "pages per minute": "ppm",
+#         "page per minute": "ppm",
+#         "pages/minute": "ppm",
+
+#         "dpi": "dpi",
+#         "sheets": "sheets",
+#         "sheet": "sheets",
+
+#         "pages": "pages",
+#         "page": "pages",
+
+#         "units": "units",
+#         "unit": "units",
+#         "pieces": "pieces",
+#         "piece": "pieces",
+
+#         "days": "days",
+#         "day": "days",
+#         "calendar days": "days",
+
+#         "years": "years",
+#         "year": "years",
+
+#         "months": "months",
+#         "month": "months",
+
+#         "working days": "working_days",
+#         "working day": "working_days",
+#         "business days": "business_days",
+#         "business day": "business_days",
+
+#         "gb": "gb",
+#         "tb": "tb",
+#         "mb": "mb",
+
+#         "inch": "inch",
+#         "inches": "inch",
+#         "in": "inch",
+
+#         "%": "%",
+#         "percent": "%",
+#         "percentage": "%",
+
+#         "ghz": "ghz",
+#         "hz": "hz",
+#         "w": "w",
+#         "kw": "kw",
+#     }
+
+#     return aliases.get(unit, unit)
+
+
+def infer_unit_from_text(value):
+    """
+    Infer a unit only when it is explicitly identifiable
+    from the vendor's extracted value.
+    """
+
+    text = str(value or "").lower()
+
+    patterns = [
+    (r"\bworking\s+days?\b", "working_days"),
+    (r"\bbusiness[\s-]+days?\b", "working_days"),
+    (r"\bcalendar\s+days?\b", "days"),
+    (r"\bdays?\b", "days"),
+    (r"\byears?\b", "years"),
+    (r"\bmonths?\b", "months"),
+    (r"\binch(?:es)?\b", "inch"),
+    (r"\bppm\b", "ppm"),
+    (r"\bdpi\b", "dpi"),
+    (r"\bsheets?\b", "sheets"),
+    (r"\bpages?\s*/\s*month\b", "pages/month"),
+    (r"\bpages?\s+per\s+month\b", "pages/month"),
+    (r"\bpages?\b", "pages"),
+    (r"\bgb\b", "gb"),
+    (r"\btb\b", "tb"),
+    (r"\bmb\b", "mb"),
+    (r"\bghz\b", "ghz"),
+    (r"\bhz\b", "hz"),
+    (r"\bkw\b", "kw"),
+    (r"\bw\b", "w"),
+    (r"%", "%"),
+]
+    for pattern, unit in patterns:
+        if re.search(pattern, text):
+            return normalize_unit(unit)
+
+    if "₹" in text or re.search(r"\binr\b", text):
+        return "inr"
+
+    return None
+
+
+# ============================================================
+# 3. UNIT CONVERSIONS
+# ============================================================
+
+def convert_to_common_unit(value, unit):
+    """
+    Convert supported units into a common comparison unit.
+
+    Returns:
+        (converted_value, common_unit)
+
+    Unsupported units remain unchanged.
+    """
+
+    unit = normalize_unit(unit)
+
+    if unit is None:
+        return value, None
+
+    # Capacity -> GB
+    capacity_factors = {
+        "mb": 1 / 1024,
+        "gb": 1,
+        "tb": 1024,
+    }
+    dimension_factors = {
+        "mm": 1,
+        "cm": 10,
+        "m": 1000,
+        "inch": 25.4,
+    }
+
+    if unit in capacity_factors:
+        return value * capacity_factors[unit], "gb"
+
+    # Dimensions -> mm
+    if unit in dimension_factors:
+        converted_value = round(value * dimension_factors[unit], 10)
+        return converted_value, "mm"
+    # Duration -> days
+    #
+    # Working days and calendar days are deliberately
+    # kept separate because they are not interchangeable.
+
+    duration_factors = {
+        "days": 1,
+        "weeks": 7,
+        "years": 365,
+        "months": 30,
+    }
+
+    if unit in duration_factors:
+        return value * duration_factors[unit], "days"
+
+    return value, unit
+
+
+# ============================================================
+# 4. TEXT COMPARISON
+# ============================================================
+def extract_required_terms(value):
+    """
+    Extract meaningful terms from comma-separated
+    or natural-language requirements.
+    """
+
+    text = str(value or "").lower()
+
+    # Normalize common connectivity spelling variations.
+    text = re.sub(r"\bwi[\s-]?fi\b", "wifi", text)
+
+    text = normalize_text(text)
+
+    # Remove common connecting words.
+    text = re.sub(
+        r"\b(and|or|the|with|including|required|support)\b",
+        " ",
+        text
+    )
+
+    return {
+        token
+        for token in text.split()
+        if len(token) > 1
+    }
+
+def normalize_boolean(value):
+    if value is None:
+        return None
+
+    text = normalize_text(value)
+
+    true_values = {
+        "true", "yes", "1", "enabled", "supported"
+    }
+
+    false_values = {
+        "false", "no", "0", "disabled", "unsupported"
+    }
+
+    if text in true_values:
+        return True
+
+    if text in false_values:
+        return False
+
+    # Check negative expressions first.
+    negative_patterns = [
+        r"\bnot\s+supported\b",
+        r"\bnot\s+enabled\b",
+        r"\bnot\s+available\b",
+        r"\bdoes\s+not\s+support\b",
+        r"\bwithout\s+support\b",
+    ]
+
+    for pattern in negative_patterns:
+        if re.search(pattern, text):
+            return False
+
+    if re.search(r"\b(no|disabled|unsupported)\b", text):
+        return False
+
+    if re.search(r"\b(yes|enabled|supported)\b", text):
+        return True
+
+    return None
+
+
+def find_negated_required_terms(actual, expected):
+    """
+    Identify required terms explicitly negated in vendor evidence.
+    Negation should apply to the relevant term, not nearby terms.
+    """
+
+    actual_tokens = normalize_text(actual).split()
+    required_terms = extract_required_terms(expected)
+
+    negated_terms = set()
+
+    for index, token in enumerate(actual_tokens):
+        if token not in required_terms:
+            continue
+
+        previous = actual_tokens[max(0, index - 2):index]
+        following = actual_tokens[index + 1:index + 3]
+
+        # Examples: "not comprehensive", "without onsite"
+        if previous and previous[-1] in {
+            "not", "no", "without", "excluding",
+        }:
+            negated_terms.add(token)
+            continue
+
+        # Examples: "comprehensive not included",
+        # "warranty is not comprehensive" is handled
+        # when the negation precedes the target term.
+        if following and following[0] in {
+            "excluded", "unavailable", "unsupported",
+        }:
+            negated_terms.add(token)
+            continue
+
+        if (
+            len(following) >= 2
+            and following[0] in {"is", "are", "was", "were"}
+            and following[1] in {"not", "never"}
+        ):
+            negated_terms.add(token)
+
+    return negated_terms
+
+
+def compare_text(actual, expected, operator):
+    """
+    Compare textual and boolean vendor evidence against
+    procurement requirements.
+
+    Results:
+        pass    - Requirement is established.
+        fail    - Explicit mismatch or contradiction.
+        unknown - Evidence is missing or insufficient.
+    """
+
+    actual_text = normalize_text(actual)
+    expected_text = normalize_text(expected)
+
+    if not actual_text or not expected_text:
+        return "unknown", "Text evidence is missing"
+
+    # Boolean-aware comparison.
+    actual_bool = normalize_boolean(actual)
+    expected_bool = normalize_boolean(expected)
+
+    if actual_bool is not None and expected_bool is not None:
+        if operator in ("=", "==", "semantic_equivalent"):
+            passed = actual_bool == expected_bool
+
+        elif operator == "!=":
+            passed = actual_bool != expected_bool
+
+        else:
+            return "unknown", (
+                f"Unsupported boolean operator: {operator}"
+            )
+
+        if passed:
+            return (
+                "pass",
+                "Vendor's boolean offer matches the requirement"
+            )
+
+        return (
+            "fail",
+            "Vendor's boolean offer does not match the requirement"
+        )
+
+    # Exact text comparison.
+    if operator in ("=", "==", "semantic_equivalent"):
+        if expected_text in actual_text:
+            return (
+                "pass",
+                "Vendor's textual offer matches the requirement"
+            )
+
+        return (
+            "fail",
+            "Vendor's textual offer does not match the requirement"
+        )
+
+    elif operator == "!=":
+        if expected_text not in actual_text:
+            return (
+                "pass",
+                "Vendor's textual offer differs from the requirement"
+            )
+
+        return (
+            "fail",
+            "Vendor's textual offer matches the excluded value"
+        )
+
+    # Required-term comparison.
+    elif operator == "contains":
+        required_terms = extract_required_terms(expected)
+        actual_terms = extract_required_terms(actual)
+
+        if not required_terms:
+            return "unknown", "No meaningful required terms found"
+
+        # Check for explicit contradictions first.
+        negated_terms = find_negated_required_terms(
+            actual,
+            expected,
+        )
+
+        if negated_terms:
+            return (
+                "fail",
+                "Vendor explicitly contradicts required terms: "
+                + ", ".join(sorted(negated_terms))
+            )
+
+        # Check whether all required terms are present.
+        missing_terms = required_terms - actual_terms
+
+        if not missing_terms:
+            return (
+                "pass",
+                "Vendor evidence contains all required terms."
+            )
+
+        return (
+            "unknown",
+            "Evidence does not establish all required terms. "
+            "Missing information: "
+            + ", ".join(sorted(missing_terms))
+        )
+
+    return "unknown", f"Unsupported text operator: {operator}"
+
+# ============================================================
+# 5. NUMERIC AND COMPOUND COMPARISON
+# ============================================================
+
+
+def compare_numeric(
+    actual,
+    expected,
+    operator,
+    actual_unit=None,
+    expected_unit=None,
+    measurement_type=None,
+):
+    actual_unit = normalize_unit(
+        actual_unit or infer_unit_from_text(actual)
+    )
+
+    expected_unit = normalize_unit(
+        expected_unit or infer_unit_from_text(expected)
+    )
+
+    # Duration comparison: extract the number associated with
+    # the duration unit, not unrelated numbers such as percentages.
+    if measurement_type == "duration":
+        actual_number = extract_duration_number(actual)
+        expected_number = extract_duration_number(expected)
+
+        # Normalized values may already be plain numbers.
+        if actual_number is None:
+            actual_numbers = extract_numbers(actual)
+            if len(actual_numbers) == 1:
+                actual_number = actual_numbers[0]
+
+        if expected_number is None:
+            expected_numbers = extract_numbers(expected)
+            if len(expected_numbers) == 1:
+                expected_number = expected_numbers[0]
+
+        if actual_number is None or expected_number is None:
+            return "unknown", "Duration values could not be extracted"
+
+        actual_numbers = [actual_number]
+        expected_numbers = [expected_number]
+
+    else:
+        actual_numbers = extract_numbers(actual)
+        expected_numbers = extract_numbers(expected)
+
+        if not actual_numbers or not expected_numbers:
+            return "unknown", "Numeric values could not be extracted"
+
+    # Compound comparison: for example 1200 x 1200 DPI.
+    if len(actual_numbers) > 1 or len(expected_numbers) > 1:
+
+        if len(actual_numbers) != len(expected_numbers):
+            return (
+                "unknown",
+                "Compound measurements have different dimensions"
+            )
+
+        if actual_unit != expected_unit:
+            return (
+                "unknown",
+                f"Unit mismatch: {actual_unit} vs {expected_unit}"
+            )
+
+        comparisons = [
+            compare_single_numbers(a, e, operator)
+            for a, e in zip(actual_numbers, expected_numbers)
+        ]
+
+        if any(result is None for result in comparisons):
+            return "unknown", "Unsupported compound comparison operator"
+
+        passed = all(comparisons)
+
+        if passed:
+            return (
+                "pass",
+                f"Vendor's compound value {actual} satisfies "
+                f"{operator} {expected}."
+            )
+
+        return (
+            "fail",
+            f"Vendor's compound value {actual} does not satisfy "
+            f"{operator} {expected}."
+        )
+
+    actual_number = actual_numbers[0]
+    expected_number = expected_numbers[0]
+
+    # Validate and convert units.
+    if expected_unit:
+        if not actual_unit:
+            return "unknown", "Vendor measurement unit is missing"
+
+        actual_number, actual_unit = convert_to_common_unit(
+            actual_number,
+            actual_unit
+        )
+
+        expected_number, expected_unit = convert_to_common_unit(
+            expected_number,
+            expected_unit
+        )
+
+        if actual_unit != expected_unit:
+            return (
+                "unknown",
+                f"Unit mismatch: vendor has {actual_unit}, "
+                f"requirement expects {expected_unit}"
+            )
+
+    passed = compare_single_numbers(
+        actual_number,
+        expected_number,
+        operator
+    )
+
+    if passed is None:
+        return "unknown", f"Unsupported numeric operator: {operator}"
+
+    if passed:
+        return (
+            "pass",
+            f"Vendor offers {actual} and satisfies "
+            f"the requirement {operator} {expected}."
+        )
+
+    return (
+        "fail",
+        f"Vendor offers {actual}, which does not satisfy "
+        f"the requirement {operator} {expected}."
+    )
+
+
+def compare_single_numbers(actual, expected, operator):
+    comparisons = {
+        ">": actual > expected,
+        ">=": actual >= expected,
+        "<": actual < expected,
+        "<=": actual <= expected,
+        "=": actual == expected,
+        "==": actual == expected,
+        "!=": actual != expected,
+    }
+
+    return comparisons.get(operator)
+
+
+def compare_compound(actual, expected_data):
+    """
+    Evaluate independently verifiable components of a
+    compound procurement requirement.
+    """
+
+    if not isinstance(expected_data, dict):
+        return "unknown", "Compound requirement data is missing or invalid"
+
+    components = expected_data.get("components")
+    match = expected_data.get("match")
+
+    if not isinstance(components, list) or not components:
+        return "unknown", "Compound requirement has no valid components"
+
+    if match not in {"all", "any"}:
+        return "unknown", "Unsupported compound matching rule"
+
+    component_results = []
+
+    for component in components:
+        component_type = component.get("type")
+        value = component.get("value")
+        operator = component.get("operator")
+        name = component.get("name", "unnamed component")
+
+        if component_type == "numeric":
+            result, explanation = compare_numeric(
+                actual=actual,
+                expected=value,
+                operator=operator,
+                actual_unit=infer_unit_from_text(actual),
+                expected_unit=component.get("unit"),
+            )
+
+        elif component_type == "text":
+            result, explanation = compare_text(
+                actual,
+                value,
+                operator,
+            )
+
+        else:
+            result = "unknown"
+            explanation = f"Unsupported component type: {component_type}"
+
+        component_results.append((name, result, explanation))
+
+    statuses = [item[1] for item in component_results]
+
+    if match == "all":
+        if "fail" in statuses:
+            overall = "fail"
+        elif "unknown" in statuses:
+            overall = "unknown"
+        else:
+            overall = "pass"
+
+    else:
+        if "pass" in statuses:
+            overall = "pass"
+        elif "unknown" in statuses:
+            overall = "unknown"
+        else:
+            overall = "fail"
+
+    details = "; ".join(
+        f"{name}: {status} ({explanation})"
+        for name, status, explanation in component_results
+    )
+
+    return overall, f"Compound comparison ({match}): {details}"
+
+# ============================================================
+# 6. MAIN VALUE COMPARISON
+# ============================================================
+
+def compare_values(
+    actual,
+    expected,
+    operator,
+    actual_unit=None,
+    expected_unit=None,
+    force_text=False,
+):
+    operator = (operator or "=").strip().lower()
+
+    if actual is None or expected is None:
+        return "unknown", "Actual or expected value is missing"
+
+    if force_text or operator in ("contains", "semantic_equivalent"):
+        return compare_text(actual, expected, operator)
+
+    # Exact equality can be numeric or textual.
+    if operator in ("=", "==", "!="):
+        actual_numbers = extract_numbers(actual)
+        expected_numbers = extract_numbers(expected)
+
+        if not actual_numbers or not expected_numbers:
+            return compare_text(actual, expected, operator)
+
+    return compare_numeric(
+        actual,
+        expected,
+        operator,
+        actual_unit,
+        expected_unit,
+    )
+
+
+# ============================================================
+# 7. REQUIREMENT EVALUATION
+# ============================================================
+
+def get_actual_value(field):
+    """
+    Prefer normalized values for scalar numeric measurements.
+
+    Preserve original values for descriptive and compound
+    specifications.
+    """
+
+    measurement_type = (
+        (field.measurement_type or "").lower()
+    )
+
+    if (
+        field.normalized_value is not None
+        and measurement_type in {
+            "capacity",
+            "quantity",
+            "rate",
+            "duration",
+            "dimensions",
+            "weight",
+            "frequency",
+            "power",
+            "monetary",
+            "percentage",
+        }
+    ):
+        return field.normalized_value
+
+    return field.extracted_value
+
+
+def get_actual_unit(field):
+    # Explicit units in the original extracted text take priority.
+    # This prevents stale database metadata from overriding
+    # clearly stated business/working/calendar days.
+    inferred_unit = infer_unit_from_text(field.extracted_value)
+
+    if inferred_unit:
+        return normalize_unit(inferred_unit)
+
+    actual_unit = field.normalized_unit or field.unit
+
+    if actual_unit:
+        return normalize_unit(actual_unit)
+
+    field_name = normalize_name(field.field_name)
+
+    if (
+        field_name in {"quantity", "quantity_offered"}
+        and field.measurement_type == "quantity"
+    ):
+        return "units"
+
+    return None
+
+
+def evaluate_requirement(requirement, extracted_fields):
+    """
+    Evaluate a requirement using its primary extracted field
+    and relevant supporting evidence.
+
+    Supporting fields enrich textual comparisons only.
+    Numeric comparisons always use the primary measurement.
+    """
+    # Exclude evidence explicitly rejected during review.
+    # Pending evidence remains eligible for automated evaluation.
+    extracted_fields = [
+        field
+        for field in extracted_fields
+        if (
+            getattr(field, "verification_status", "pending") or "pending"
+        ).lower() != "rejected"
+    ]
+    candidates = find_extracted_candidates(
+        requirement,
+        extracted_fields,
+    )
+
+    primary_candidates = [
+        candidate
+        for candidate in candidates
+        if candidate["match_role"] == "primary"
+    ]
+
+    if not primary_candidates:
+        return {
+            "result": "unknown",
+            "actual_value": None,
+            "explanation": (
+                "No matching primary vendor evidence was found "
+                "for this requirement."
+            ),
+            "evidence_text": None,
+            "extracted_data_id": None,
+        }
+
+    primary = primary_candidates[0]["field"]
+
+    actual_value = get_actual_value(primary)
+    actual_unit = get_actual_unit(primary)
+
+    expected_value = requirement.expected_value
+    expected_unit = requirement.unit
+
+    comparison_method = (
+        getattr(requirement, "comparison_method", None)
+        or "semantic_text"
+    ).lower()
+
+    operator = requirement.operator or "="
+
+    # Supporting evidence is used only for textual comparisons.
+    textual_methods = {
+        "exact_text",
+        "set_contains",
+    }
+
+    evidence_candidates = [primary]
+
+    if comparison_method in textual_methods:
+        evidence_candidates.extend(
+            candidate["field"]
+            for candidate in candidates
+            if candidate["match_role"] == "supporting"
+        )
+
+    # Build traceable evidence without duplicating identical text.
+    evidence_parts = []
+    comparison_parts = []
+    seen_evidence = set()
+    seen_values = set()
+
+    for field in evidence_candidates:
+        field_name = normalize_name(field.field_name)
+
+        field_value = field.extracted_value
+        field_evidence = field.evidence_text
+
+        if field_value is not None:
+            value_text = str(field_value).strip()
+
+            if value_text and value_text.lower() not in seen_values:
+                comparison_parts.append(value_text)
+                seen_values.add(value_text.lower())
+
+        if field_evidence:
+            evidence = str(field_evidence).strip()
+
+            if evidence and evidence.lower() not in seen_evidence:
+                evidence_parts.append(
+                    f"{field_name}: {evidence}"
+                )
+                comparison_parts.append(evidence)
+                seen_evidence.add(evidence.lower())
+
+    evidence_text = "\n".join(evidence_parts) or None
+
+    # Enforce evidence requirement.
+    if requirement.evidence_required and not evidence_text:
+        return {
+            "result": "unknown",
+            "actual_value": str(actual_value)[:255]
+            if actual_value is not None else None,
+            "explanation": (
+                "Supporting evidence is required but "
+                "was not found."
+            ),
+            "evidence_text": None,
+            "extracted_data_id": primary.id,
+        }
+
+    if actual_value is None:
+        result, explanation = (
+            "unknown",
+            "Vendor's extracted value is missing."
+        )
+
+    elif comparison_method == "compound":
+        result, explanation = compare_compound(
+            actual=primary.extracted_value,
+        expected_data=requirement.expected_value_data,
+    )
+
+    elif comparison_method in {"numeric", "duration"}:
+        result, explanation = compare_numeric(
+        actual=actual_value,
+        expected=expected_value,
+        operator=operator,
+        actual_unit=actual_unit,
+        expected_unit=expected_unit,
+        measurement_type=requirement.value_type,
+    )
+
+    elif comparison_method == "boolean":
+        result, explanation = compare_text(
+            actual_value,
+            expected_value,
+            operator,
+        )
+
+    elif comparison_method == "exact_text":
+        combined_actual = " ".join(comparison_parts)
+
+        result, explanation = compare_text(
+            combined_actual,
+            expected_value,
+            operator,
+        )
+
+    elif comparison_method == "set_contains":
+        combined_actual = " ".join(comparison_parts)
+
+        result, explanation = compare_text(
+            combined_actual,
+            expected_value,
+            "contains",
+        )
+
+    elif comparison_method == "semantic_text":
+        result, explanation = compare_text(
+            actual_value,
+            expected_value,
+            operator,
+        )
+
+    else:
+        result, explanation = (
+            "unknown",
+            f"Unsupported comparison method: {comparison_method}"
+        )
+
+    display_value = (
+        " ".join(comparison_parts)
+        if comparison_method in textual_methods
+        else actual_value
+    )
+
+    return {
+        "result": result,
+        "actual_value": str(display_value)[:255]
+        if display_value is not None else None,
+        "explanation": explanation,
+        "evidence_text": evidence_text,
+        "extracted_data_id": primary.id,
+    }
+
+
+# ============================================================
+# 8. CATEGORY SCORING
+# ============================================================
+
+def calculate_category_scores(requirements, results):
+    category_scores = {}
+
+    for requirement in requirements:
+        category = normalize_text(requirement.category) or "other"
+
+        if category not in category_scores:
+            category_scores[category] = {
+                "passed_weight": 0.0,
+                "total_weight": 0.0,
+            }
+
+        weight = float(requirement.weight or 1.0)
+
+        category_scores[category]["total_weight"] += weight
+
+        if results.get(requirement.id) == "pass":
+            category_scores[category]["passed_weight"] += weight
+
+    return category_scores
+
+
+def get_standard_category_score(scores, keywords):
+    matching_categories = [
+        values
+        for category, values in scores.items()
+        if any(keyword in category for keyword in keywords)
+    ]
+
+    total_weight = sum(
+        values["total_weight"]
+        for values in matching_categories
+    )
+
+    passed_weight = sum(
+        values["passed_weight"]
+        for values in matching_categories
+    )
+
+    if total_weight == 0:
+        return None
+
+    return passed_weight / total_weight * 100
+
+
+# ============================================================
+# 9. EVALUATE COMPLETE PROCUREMENT SESSION
+# ============================================================
+
+def evaluate_session(db: Session, session_id: int):
+    session = db.query(AnalysisSession).filter(
+        AnalysisSession.id == session_id
+    ).first()
+
+    if not session:
+        return None
+
+    requirements = db.query(ProcurementRequirement).filter(
+        ProcurementRequirement.session_id == session_id
+    ).order_by(
+        ProcurementRequirement.id.asc()
+    ).all()
+
+    vendors = db.query(SessionVendor).filter(
+        SessionVendor.session_id == session_id
+    ).all()
+
+    if not requirements:
+        raise ValueError(
+            "Add procurement requirements before evaluation"
+        )
+
+    if not vendors:
+        raise ValueError(
+            "No vendors found in this analysis session"
+        )
+
+    try:
+        for vendor in vendors:
+
+            documents = db.query(Document).filter(
+                Document.session_id == session_id,
+                Document.vendor_id == vendor.id
+            ).all()
+
+            document_ids = [
+                document.id for document in documents
+            ]
+
+            extracted_fields = []
+
+            if document_ids:
+                extracted_fields = db.query(
+                    ExtractedVendorData
+                ).filter(
+                    ExtractedVendorData.document_id.in_(
+                        document_ids
+                    )
+                ).order_by(
+                    ExtractedVendorData.id.asc()
+                ).all()
+
+            evaluation = db.query(Evaluation).filter(
+                Evaluation.session_id == session_id,
+                Evaluation.vendor_id == vendor.id
+            ).first()
+
+            if not evaluation:
+                evaluation = Evaluation(
+                    session_id=session_id,
+                    vendor_id=vendor.id,
+                )
+
+                db.add(evaluation)
+                db.flush()
+
+            else:
+                db.query(RequirementEvaluation).filter(
+                    RequirementEvaluation.evaluation_id
+                    == evaluation.id
+                ).delete(synchronize_session=False)
+
+            requirement_statuses = {}
+
+            passed_count = 0
+            failed_count = 0
+            unknown_count = 0
+
+            passed_weight = 0.0
+
+            total_weight = sum(
+                float(requirement.weight or 1.0)
+                for requirement in requirements
+            )
+
+            mandatory_failure = False
+
+            # Evaluate each requirement.
+            for requirement in requirements:
+
+                outcome = evaluate_requirement(
+                    requirement,
+                    extracted_fields
+                )
+
+                result = outcome["result"]
+
+                requirement_statuses[requirement.id] = result
+
+                weight = float(requirement.weight or 1.0)
+
+                if result == "pass":
+                    passed_count += 1
+                    passed_weight += weight
+
+                elif result == "fail":
+                    failed_count += 1
+
+                else:
+                    unknown_count += 1
+
+                if requirement.is_mandatory and result == "fail":
+                    mandatory_failure = True
+
+                db.add(RequirementEvaluation(
+                    evaluation_id=evaluation.id,
+                    requirement_id=requirement.id,
+                    extracted_data_id=outcome["extracted_data_id"],
+                    result=result,
+                    expected_value=requirement.expected_value,
+                    actual_value=outcome["actual_value"],
+                    explanation=outcome["explanation"],
+                    evidence_text=outcome["evidence_text"],
+                ))
+
+            # Category scores.
+            category_scores = calculate_category_scores(
+                requirements,
+                requirement_statuses
+            )
+
+            technical_score = get_standard_category_score(
+                category_scores,
+                ["technical"]
+            )
+
+            commercial_score = get_standard_category_score(
+                category_scores,
+                ["commercial", "payment"]
+            )
+
+            delivery_score = get_standard_category_score(
+                category_scores,
+                ["delivery"]
+            )
+
+            warranty_score = get_standard_category_score(
+                category_scores,
+                ["warranty"]
+            )
+
+            # Overall score includes all weighted requirements.
+            overall_score = (
+                passed_weight / total_weight * 100
+                if total_weight else None
+            )
+
+            evaluation.technical_score = technical_score
+            evaluation.commercial_score = commercial_score
+            evaluation.delivery_score = delivery_score
+            evaluation.warranty_score = warranty_score
+            evaluation.overall_score = overall_score
+
+            evaluation.summary = (
+                f"{passed_count} passed, "
+                f"{failed_count} failed, "
+                f"{unknown_count} unknown"
+            )
+
+            # Recommendation.
+            if mandatory_failure:
+                evaluation.recommendation = "Disqualified"
+
+            elif any(
+                requirement.is_mandatory
+                and requirement_statuses.get(requirement.id) == "unknown"
+                for requirement in requirements
+            ):
+                evaluation.recommendation = "Insufficient Data"
+
+            elif failed_count:
+                evaluation.recommendation = "Needs Review"
+
+            elif unknown_count:
+                evaluation.recommendation = "Insufficient Data"
+
+            else:
+                evaluation.recommendation = "Meets Requirements"
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return get_comparison(db, session_id)
+
+
+# ============================================================
+# 10. COMPARISON RESPONSE
+# ============================================================
+
+
+def get_comparison(db: Session, session_id: int):
+    session = db.query(AnalysisSession).filter(
+        AnalysisSession.id == session_id
+    ).first()
+
+    if not session:
+        return None
+
+    vendors = db.query(SessionVendor).filter(
+        SessionVendor.session_id == session_id
+    ).all()
+
+    requirements = db.query(ProcurementRequirement).filter(
+        ProcurementRequirement.session_id == session_id
+    ).order_by(
+        ProcurementRequirement.id.asc()
+    ).all()
+
+    vendor_results = []
+
+    for vendor in vendors:
+
+        evaluation = db.query(Evaluation).filter(
+            Evaluation.session_id == session_id,
+            Evaluation.vendor_id == vendor.id
+        ).first()
+
+        documents = db.query(Document).filter(
+            Document.session_id == session_id,
+            Document.vendor_id == vendor.id
+        ).all()
+
+        document_ids = [
+            document.id for document in documents
+        ]
+
+        fields = []
+
+        if document_ids:
+            fields = db.query(ExtractedVendorData).filter(
+                ExtractedVendorData.document_id.in_(document_ids)
+            ).order_by(
+                ExtractedVendorData.id.asc()
+            ).all()
+
+        requirement_results = []
+
+        if evaluation:
+            requirement_results = db.query(
+                RequirementEvaluation
+            ).filter(
+                RequirementEvaluation.evaluation_id == evaluation.id
+            ).all()
+
+        # --------------------------------------------------------
+        # EVIDENCE COVERAGE AND EVALUATED PASS RATE
+        # --------------------------------------------------------
+
+        total_weight = sum(
+            float(requirement.weight or 1.0)
+            for requirement in requirements
+        )
+
+        passed_weight = 0.0
+        evaluated_weight = 0.0
+
+        results_by_requirement = {
+            item.requirement_id: item.result
+            for item in requirement_results
+        }
+
+        for requirement in requirements:
+
+            result = results_by_requirement.get(
+                requirement.id, "unknown"
+            )
+
+            weight = float(requirement.weight or 1.0)
+
+            if result == "pass":
+                passed_weight += weight
+                evaluated_weight += weight
+
+            elif result == "fail":
+                evaluated_weight += weight
+
+        evidence_coverage = (
+            evaluated_weight / total_weight * 100
+            if total_weight else None
+        )
+
+        evaluated_pass_rate = (
+            passed_weight / evaluated_weight * 100
+            if evaluated_weight else None
+        )
+
+        vendor_results.append({
+            "vendor_id": vendor.id,
+            "vendor_name": vendor.vendor_name,
+
+            "overall_score": (
+                evaluation.overall_score if evaluation else None
+            ),
+
+            "evidence_coverage": (
+                evidence_coverage if evaluation else None
+            ),
+
+            "evaluated_pass_rate": (
+                evaluated_pass_rate if evaluation else None
+            ),
+
+            "technical_score": (
+                evaluation.technical_score if evaluation else None
+            ),
+
+            "commercial_score": (
+                evaluation.commercial_score if evaluation else None
+            ),
+
+            "delivery_score": (
+                evaluation.delivery_score if evaluation else None
+            ),
+
+            "warranty_score": (
+                evaluation.warranty_score if evaluation else None
+            ),
+
+            "summary": (
+                evaluation.summary if evaluation else None
+            ),
+
+            "recommendation": (
+                evaluation.recommendation
+                if evaluation else "Not Evaluated"
+            ),
+
+            "extracted_data": [
+                {
+                    "field_name": field.field_name,
+                    "value": field.extracted_value,
+                    "normalized_value": field.normalized_value,
+                    "unit": field.unit,
+                    "normalized_unit": field.normalized_unit,
+                    "measurement_type": field.measurement_type,
+                    "confidence_score": field.confidence_score,
+                    "evidence_text": field.evidence_text,
+                    "page_number": field.page_number,
+                }
+                for field in fields
+            ],
+
+            "requirement_results": [
+                {
+                    "requirement_id": item.requirement_id,
+                    "result": item.result,
+                    "expected_value": item.expected_value,
+                    "actual_value": item.actual_value,
+                    "explanation": item.explanation,
+                    "evidence_text": item.evidence_text,
+                }
+                for item in requirement_results
+            ],
+        })
+
+    # --------------------------------------------------------
+    # MANDATORY REQUIREMENT ELIGIBILITY
+    # --------------------------------------------------------
+
+    mandatory_requirements = [
+        requirement
+        for requirement in requirements
+        if requirement.is_mandatory
+    ]
+
+    eligible_vendors = []
+    vendor_issues = []
+
+    for vendor in vendor_results:
+
+        if vendor["overall_score"] is None:
+            vendor["eligibility_status"] = "Not Evaluated"
+            vendor["rank"] = None
+            vendor["ranking_reason"] = (
+                "Vendor has not been evaluated."
+            )
+            continue
+
+        results_by_requirement = {
+            item["requirement_id"]: item
+            for item in vendor["requirement_results"]
+        }
+
+        mandatory_failures = []
+        mandatory_unknowns = []
+
+        issues = []
+
+        for requirement in mandatory_requirements:
+
+            result = results_by_requirement.get(requirement.id)
+
+            status = (
+                result["result"]
+                if result else "unknown"
+            )
+
+            if status == "fail":
+                mandatory_failures.append(requirement.name)
+
+            elif status != "pass":
+                mandatory_unknowns.append(requirement.name)
+
+            if status != "pass":
+                issues.append({
+                    "requirement": requirement.name,
+                    "status": (
+                        "Failed"
+                        if status == "fail"
+                        else "Insufficient Data"
+                    ),
+                    "expected_value": (
+                        result["expected_value"]
+                        if result else requirement.expected_value
+                    ),
+                    "actual_value": (
+                        result["actual_value"]
+                        if result else None
+                    ),
+                    "explanation": (
+                        result["explanation"]
+                        if result else "No evaluation result available."
+                    ),
+                    "action": (
+                        f"Verify or resolve the requirement: "
+                        f"{requirement.name}."
+                    ),
+                })
+
+        if mandatory_failures:
+            vendor["eligibility_status"] = "Disqualified"
+            vendor["rank"] = None
+
+            vendor["ranking_reason"] = (
+                "Failed mandatory requirements: "
+                + ", ".join(mandatory_failures)
+            )
+
+        elif mandatory_unknowns:
+            vendor["eligibility_status"] = "Insufficient Data"
+            vendor["rank"] = None
+
+            vendor["ranking_reason"] = (
+                "Mandatory requirements need verification: "
+                + ", ".join(mandatory_unknowns)
+            )
+
+        else:
+            vendor["eligibility_status"] = "Eligible"
+
+            vendor["ranking_reason"] = (
+                "Passed all mandatory requirements."
+            )
+
+            eligible_vendors.append(vendor)
+
+        if issues:
+            vendor_issues.append({
+                "vendor_id": vendor["vendor_id"],
+                "vendor_name": vendor["vendor_name"],
+                "eligibility_status": vendor["eligibility_status"],
+                "issues": issues,
+            })
+
+    # --------------------------------------------------------
+    # RANK ELIGIBLE VENDORS
+    # --------------------------------------------------------
+
+    eligible_vendors.sort(
+        key=lambda item: item["overall_score"],
+        reverse=True
+    )
+
+    for rank, vendor in enumerate(eligible_vendors, start=1):
+        vendor["rank"] = rank
+
+    # --------------------------------------------------------
+    # PROCUREMENT RECOMMENDATION
+    # --------------------------------------------------------
+
+    if eligible_vendors:
+        best_vendor = eligible_vendors[0]
+
+        procurement_recommendation = {
+            "status": "vendor_available",
+
+            "message": (
+                f"{best_vendor['vendor_name']} is the highest-ranked "
+                f"eligible vendor with an overall score of "
+                f"{best_vendor['overall_score']:.2f}."
+            ),
+
+            "recommended_vendor": {
+                "vendor_id": best_vendor["vendor_id"],
+                "vendor_name": best_vendor["vendor_name"],
+                "overall_score": best_vendor["overall_score"],
+                "rank": best_vendor["rank"],
+            },
+
+            "vendor_issues": vendor_issues,
+        }
+
+    else:
+        procurement_recommendation = {
+            "status": "no_eligible_vendor",
+
+            "message": (
+                "No vendor currently satisfies all mandatory "
+                "procurement requirements with sufficient evidence."
+            ),
+
+            "recommended_vendor": None,
+
+            "vendor_issues": vendor_issues,
+        }
+
+    # --------------------------------------------------------
+    # FINAL RESPONSE
+    # --------------------------------------------------------
+
+    return {
+        "session_id": session_id,
+
+        "requirements": [
+            {
+                "id": requirement.id,
+                "name": requirement.name,
+                "category": requirement.category,
+                "expected_value": requirement.expected_value,
+                "operator": requirement.operator,
+                "weight": requirement.weight,
+                "is_mandatory": requirement.is_mandatory,
+            }
+            for requirement in requirements
+        ],
+
+        "vendors": vendor_results,
+
+        "procurement_recommendation": procurement_recommendation,
+    }

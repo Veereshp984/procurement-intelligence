@@ -1,0 +1,49 @@
+
+# ==========================================
+# 1. BACKEND API
+# ==========================================
+fastapi
+uvicorn[standard]
+python-multipart
+
+# ==========================================
+# 2. CONFIGURATION AND VALIDATION
+# ==========================================
+pydantic
+pydantic-settings
+python-dotenv
+
+# ==========================================
+# 3. DATABASE AND ORM
+# ==========================================
+sqlalchemy
+alembic
+psycopg[binary]
+pgvector
+
+# ==========================================
+# 4. DOCUMENT PROCESSING AND OCR
+# ==========================================
+pymupdf
+pytesseract
+Pillow
+python-docx
+
+# ==========================================
+# 5. AI AND LLM INTEGRATION
+# ==========================================
+groq
+ollama
+httpx
+
+
+# ==========================================
+# 7. PDF REPORT GENERATION
+# ==========================================
+reportlab
+
+# ==========================================
+# 8. TESTING
+# ==========================================
+pytest
+pytest-asyncio
