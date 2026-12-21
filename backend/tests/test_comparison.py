@@ -12,6 +12,9 @@ from app.services.evaluation_service import (
     evidence_supports_extracted_value,
     extract_evidence_numeric_measurements,
     _serialize_requirement_result,
+    calculate_category_scores,
+    calculate_overall_score,
+    get_standard_category_score,
 )
 from app.services.normalization_service import normalize_unit
 from app.services.evaluation_service import get_comparison
@@ -59,14 +62,29 @@ class ComparisonQueryStub:
 
     def all(self):
         if self.entities == (RequirementEvaluation, ExtractedVendorData, Document):
+            sequences = self.data.get("joined_results_by_vendor")
+            if sequences is not None:
+                index = self.counters.get("joined_calls", 0)
+                self.counters["joined_calls"] = index + 1
+                return sequences[index]
             return self.data["joined_results"]
         if self.entities == (SessionVendor,):
-            return [self.data["vendor"]]
+            return self.data.get("vendors", [self.data.get("vendor")])
         if self.entities == (ProcurementRequirement,):
-            return [self.data["requirement"]]
+            return self.data.get("requirements", [self.data.get("requirement")])
         if self.entities == (Document,):
+            sequences = self.data.get("documents_by_vendor")
+            if sequences is not None:
+                index = self.counters.get("document_calls", 0)
+                self.counters["document_calls"] = index + 1
+                return sequences[index]
             return [self.data["document"]] if self.data["document"] else []
         if self.entities == (ExtractedVendorData,):
+            sequences = self.data.get("extracted_by_vendor")
+            if sequences is not None:
+                index = self.counters.get("extracted_calls", 0)
+                self.counters["extracted_calls"] = index + 1
+                return sequences[index]
             return [self.data["extracted"]] if self.data["extracted"] else []
         raise AssertionError(f"Unexpected query entities: {self.entities}")
 
@@ -74,6 +92,11 @@ class ComparisonQueryStub:
         if self.entities == (AnalysisSession,):
             return self.data["session"]
         if self.entities == (Evaluation,):
+            evaluations = self.data.get("evaluations")
+            if evaluations is not None:
+                index = self.counters.get("evaluation_calls", 0)
+                self.counters["evaluation_calls"] = index + 1
+                return evaluations[index]
             return self.data["evaluation"]
         raise AssertionError(f"Unexpected first() query: {self.entities}")
 
@@ -182,6 +205,309 @@ def test_get_comparison_handles_missing_document():
     assert result["page_number"] == 4
     assert result["source_document_id"] is None
     assert result["original_filename"] is None
+
+
+def _scoring_requirements(weights, category="technical", mandatory=False):
+    return [
+        SimpleNamespace(
+            id=index + 1,
+            category=category,
+            weight=weight,
+            is_mandatory=mandatory,
+        )
+        for index, weight in enumerate(weights)
+    ]
+
+
+def test_overall_score_uses_positive_weights_for_pass_fail_unknown():
+    requirements = _scoring_requirements([2, 1, 3])
+
+    assert calculate_overall_score(
+        requirements, {1: "pass", 2: "fail", 3: "unknown"}
+    ) == pytest.approx(33.333333)
+
+
+@pytest.mark.parametrize(
+    "statuses, expected",
+    [
+        ({1: "pass", 2: "pass"}, 100.0),
+        ({1: "fail", 2: "fail"}, 0.0),
+        ({1: "unknown", 2: "unknown"}, 0.0),
+    ],
+)
+def test_overall_score_all_pass_fail_or_unknown(statuses, expected):
+    assert calculate_overall_score(_scoring_requirements([1, 1]), statuses) == expected
+
+
+def test_category_score_uses_weighted_pass_fail_unknown_denominator():
+    requirements = _scoring_requirements([2, 1, 3])
+    scores = calculate_category_scores(
+        requirements,
+        {1: "pass", 2: "fail", 3: "unknown"},
+    )
+
+    assert scores["technical"] == {
+        "passed_weight": 2.0,
+        "total_weight": 6.0,
+    }
+    assert get_standard_category_score(scores, ["technical"]) == pytest.approx(
+        100 / 3
+    )
+
+
+def test_zero_weight_is_excluded_from_overall_and_category_scores():
+    requirements = _scoring_requirements([2, 0])
+    statuses = {1: "fail", 2: "pass"}
+
+    assert calculate_overall_score(requirements, statuses) == 0.0
+    category_scores = calculate_category_scores(requirements, statuses)
+    assert category_scores["technical"] == {
+        "passed_weight": 0.0,
+        "total_weight": 2.0,
+    }
+    assert get_standard_category_score(category_scores, ["technical"]) == 0.0
+
+
+def test_no_positive_weight_returns_none_for_overall_and_category_scores():
+    requirements = _scoring_requirements([0, 0])
+
+    assert calculate_overall_score(requirements, {1: "pass", 2: "pass"}) is None
+    category_scores = calculate_category_scores(requirements, {1: "pass", 2: "pass"})
+    assert get_standard_category_score(category_scores, ["technical"]) is None
+
+
+@pytest.mark.parametrize(
+    "weight",
+    [-1, "invalid", True, float("nan"), float("inf"), float("-inf")],
+)
+def test_invalid_weights_are_rejected_by_scoring(weight):
+    requirements = _scoring_requirements([weight])
+
+    with pytest.raises(ValueError, match="finite non-negative"):
+        calculate_overall_score(requirements, {1: "pass"})
+    with pytest.raises(ValueError, match="finite non-negative"):
+        calculate_category_scores(requirements, {1: "pass"})
+
+
+def test_optional_unknown_scored_zero_when_weight_is_positive():
+    requirements = _scoring_requirements([1], mandatory=False)
+    assert calculate_overall_score(requirements, {1: "unknown"}) == 0.0
+
+
+def test_mandatory_unknown_and_fail_statuses_remain_distinct_in_comparison_gate():
+    unknown_data = make_get_comparison_fixture()
+    unknown_data["requirement"].weight = 1.0
+    unknown_data["joined_results"][0][0].result = "unknown"
+    unknown_data["evaluation"].overall_score = 0.0
+    unknown_response = get_comparison(ComparisonDatabaseStub(unknown_data), 7)
+    assert unknown_response["vendors"][0]["eligibility_status"] == "Insufficient Data"
+
+    failed_data = make_get_comparison_fixture()
+    failed_data["joined_results"][0][0].result = "fail"
+    failed_data["evaluation"].overall_score = 0.0
+    failed_response = get_comparison(ComparisonDatabaseStub(failed_data), 7)
+    assert failed_response["vendors"][0]["eligibility_status"] == "Disqualified"
+
+
+def test_optional_unknown_does_not_independently_block_eligibility():
+    data = make_get_comparison_fixture()
+    data["requirement"].is_mandatory = False
+    data["joined_results"][0][0].result = "unknown"
+    data["evaluation"].overall_score = 0.0
+
+    response = get_comparison(ComparisonDatabaseStub(data), 7)
+
+    assert response["vendors"][0]["eligibility_status"] == "Eligible"
+
+
+def test_vendors_with_different_coverage_keep_overall_score_ranking():
+    requirements = [
+        SimpleNamespace(
+            id=index, name=f"Optional {index}", category="technical",
+            expected_value="yes", operator="=", comparison_method="boolean",
+            unit=None, expected_value_data=None, weight=1.0,
+            is_mandatory=False,
+        )
+        for index in (1, 2)
+    ]
+    result = lambda requirement_id, status: SimpleNamespace(
+        requirement_id=requirement_id, result=status,
+        expected_value="yes", actual_value=None, explanation="", evidence_text=None,
+        extracted_data_id=None,
+    )
+    data = {
+        "session": SimpleNamespace(id=7),
+        "vendors": [
+            SimpleNamespace(id=5, vendor_name="Lower overall"),
+            SimpleNamespace(id=6, vendor_name="Higher overall"),
+        ],
+        "requirements": requirements,
+        "evaluations": [
+            SimpleNamespace(id=41, overall_score=60.0, technical_score=None,
+                            commercial_score=None, delivery_score=None,
+                            warranty_score=None, summary="", recommendation="Needs Review"),
+            SimpleNamespace(id=42, overall_score=80.0, technical_score=None,
+                            commercial_score=None, delivery_score=None,
+                            warranty_score=None, summary="", recommendation="Needs Review"),
+        ],
+        "documents_by_vendor": [[], []],
+        "joined_results_by_vendor": [
+            [(result(1, "pass"), None, None), (result(2, "unknown"), None, None)],
+            [(result(1, "pass"), None, None), (result(2, "fail"), None, None)],
+        ],
+    }
+
+    response = get_comparison(ComparisonDatabaseStub(data), 7)
+    lower, higher = response["vendors"]
+
+    assert lower["evidence_coverage"] == 50.0
+    assert lower["evaluated_pass_rate"] == 100.0
+    assert higher["evidence_coverage"] == 100.0
+    assert higher["evaluated_pass_rate"] == 50.0
+    assert higher["rank"] == 1
+    assert lower["rank"] == 2
+
+
+def _comparison_data_for_scores(scores, statuses=None):
+    statuses = statuses or ["pass"] * len(scores)
+    requirement = SimpleNamespace(
+        id=1, name="Mandatory spec", category="technical",
+        expected_value="yes", operator="=", comparison_method="boolean",
+        unit=None, expected_value_data=None, weight=1.0,
+        is_mandatory=True,
+    )
+    vendors = [
+        SimpleNamespace(id=index + 1, vendor_name=f"Vendor {index + 1}")
+        for index in range(len(scores))
+    ]
+    evaluations = [
+        SimpleNamespace(
+            id=index + 100,
+            overall_score=score,
+            technical_score=None,
+            commercial_score=None,
+            delivery_score=None,
+            warranty_score=None,
+            summary="",
+            recommendation="Meets Requirements",
+        )
+        for index, score in enumerate(scores)
+    ]
+    joined_results = [
+        [(
+            SimpleNamespace(
+                requirement_id=1,
+                result=status,
+                expected_value="yes",
+                actual_value="yes" if status == "pass" else None,
+                explanation="",
+                evidence_text=None,
+                extracted_data_id=None,
+            ),
+            None,
+            None,
+        )]
+        for status in statuses
+    ]
+    return {
+        "session": SimpleNamespace(id=7),
+        "vendors": vendors,
+        "requirements": [requirement],
+        "evaluations": evaluations,
+        "documents_by_vendor": [[] for _ in scores],
+        "joined_results_by_vendor": joined_results,
+    }
+
+
+def _ranked_vendor_names(scores, statuses=None):
+    response = get_comparison(
+        ComparisonDatabaseStub(_comparison_data_for_scores(scores, statuses)),
+        7,
+    )
+    return [vendor["vendor_name"] for vendor in response["vendors"]], response["vendors"]
+
+
+def test_eligible_vendors_with_numeric_scores_rank_descending():
+    names, vendors = _ranked_vendor_names([60.0, 95.0, 80.0])
+
+    assert names == ["Vendor 2", "Vendor 3", "Vendor 1"]
+    assert [vendor["rank"] for vendor in vendors] == [1, 2, 3]
+
+
+def test_eligible_vendors_with_none_scores_remain_eligible_and_stable():
+    names, vendors = _ranked_vendor_names([None, None, None])
+
+    assert names == ["Vendor 1", "Vendor 2", "Vendor 3"]
+    assert all(vendor["eligibility_status"] == "Eligible" for vendor in vendors)
+    assert all(vendor["rank"] is None for vendor in vendors)
+    assert all("no positive-weight scoring criteria" in vendor["ranking_reason"] for vendor in vendors)
+
+
+def test_all_eligible_none_score_vendors_return_no_recommendation_without_error():
+    response = get_comparison(
+        ComparisonDatabaseStub(_comparison_data_for_scores([None, None])),
+        7,
+    )
+
+    recommendation = response["procurement_recommendation"]
+    assert recommendation["status"] == "eligible_but_unranked"
+    assert recommendation["recommended_vendor"] is None
+    assert "no positive-weight scoring criteria" in recommendation["message"]
+
+
+def test_numeric_scores_rank_before_none_scores_and_none_order_is_stable():
+    names, vendors = _ranked_vendor_names([None, 70.0, None, 90.0])
+
+    assert names == ["Vendor 4", "Vendor 2", "Vendor 1", "Vendor 3"]
+    assert [vendor["rank"] for vendor in vendors] == [1, 2, None, None]
+    assert [vendor["eligibility_status"] for vendor in vendors] == [
+        "Eligible", "Eligible", "Eligible", "Eligible",
+    ]
+    assert "no positive-weight scoring criteria" in vendors[2]["ranking_reason"]
+    assert "no positive-weight scoring criteria" in vendors[3]["ranking_reason"]
+
+
+def test_mixed_numeric_and_none_scores_recommend_numeric_vendor():
+    response = get_comparison(
+        ComparisonDatabaseStub(_comparison_data_for_scores([None, 70.0, None, 90.0])),
+        7,
+    )
+
+    assert response["procurement_recommendation"]["status"] == "vendor_available"
+    assert response["procurement_recommendation"]["recommended_vendor"]["vendor_name"] == "Vendor 4"
+    assert response["procurement_recommendation"]["recommended_vendor"]["overall_score"] == 90.0
+
+
+def test_equal_numeric_scores_keep_stable_vendor_order():
+    names, _ = _ranked_vendor_names([75.0, 75.0, 75.0])
+
+    assert names == ["Vendor 1", "Vendor 2", "Vendor 3"]
+
+
+def test_numeric_scores_preserve_existing_recommendation_contract():
+    response = get_comparison(
+        ComparisonDatabaseStub(_comparison_data_for_scores([60.0, 95.0, 80.0])),
+        7,
+    )
+
+    recommendation = response["procurement_recommendation"]
+    assert recommendation["status"] == "vendor_available"
+    assert recommendation["recommended_vendor"]["vendor_name"] == "Vendor 2"
+    assert recommendation["recommended_vendor"]["overall_score"] == 95.0
+
+
+@pytest.mark.parametrize(
+    "status, expected_eligibility",
+    [("unknown", "Insufficient Data"), ("fail", "Disqualified")],
+)
+def test_none_score_does_not_change_mandatory_unknown_or_fail_gate(
+    status,
+    expected_eligibility,
+):
+    _, vendors = _ranked_vendor_names([None], [status])
+
+    assert vendors[0]["eligibility_status"] == expected_eligibility
+    assert vendors[0]["rank"] is None
 
 
 def make_traceability_records(extracted_data=None, document=None, requirement=None):

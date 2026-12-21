@@ -1,5 +1,6 @@
 
 import re
+import math
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 
@@ -1876,6 +1877,28 @@ def evaluate_requirement(requirement, extracted_fields):
 # 8. CATEGORY SCORING
 # ============================================================
 
+def _requirement_weight(requirement) -> float:
+    """Return a validated non-negative weight for scoring calculations."""
+    raw_weight = getattr(requirement, "weight", None)
+    if raw_weight is None:
+        raw_weight = 1.0
+
+    if isinstance(raw_weight, bool):
+        raise ValueError("Requirement weight must be a finite non-negative number")
+
+    try:
+        weight = float(raw_weight)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(
+            "Requirement weight must be a finite non-negative number"
+        ) from error
+
+    if not math.isfinite(weight) or weight < 0:
+        raise ValueError("Requirement weight must be a finite non-negative number")
+
+    return weight
+
+
 def calculate_category_scores(requirements, results):
     category_scores = {}
 
@@ -1888,7 +1911,7 @@ def calculate_category_scores(requirements, results):
                 "total_weight": 0.0,
             }
 
-        weight = float(requirement.weight or 1.0)
+        weight = _requirement_weight(requirement)
 
         category_scores[category]["total_weight"] += weight
 
@@ -1896,6 +1919,23 @@ def calculate_category_scores(requirements, results):
             category_scores[category]["passed_weight"] += weight
 
     return category_scores
+
+
+def calculate_overall_score(requirements, results):
+    weights = {
+        requirement.id: _requirement_weight(requirement)
+        for requirement in requirements
+    }
+    total_weight = sum(weights.values())
+    if total_weight <= 0:
+        return None
+
+    passed_weight = sum(
+        weight
+        for requirement_id, weight in weights.items()
+        if results.get(requirement_id) == "pass"
+    )
+    return passed_weight / total_weight * 100
 
 
 def get_standard_category_score(scores, keywords):
@@ -1915,7 +1955,7 @@ def get_standard_category_score(scores, keywords):
         for values in matching_categories
     )
 
-    if total_weight == 0:
+    if total_weight <= 0:
         return None
 
     return passed_weight / total_weight * 100
@@ -2004,13 +2044,6 @@ def evaluate_session(db: Session, session_id: int):
             failed_count = 0
             unknown_count = 0
 
-            passed_weight = 0.0
-
-            total_weight = sum(
-                float(requirement.weight or 1.0)
-                for requirement in requirements
-            )
-
             mandatory_failure = False
 
             # Evaluate each requirement.
@@ -2025,11 +2058,8 @@ def evaluate_session(db: Session, session_id: int):
 
                 requirement_statuses[requirement.id] = result
 
-                weight = float(requirement.weight or 1.0)
-
                 if result == "pass":
                     passed_count += 1
-                    passed_weight += weight
 
                 elif result == "fail":
                     failed_count += 1
@@ -2077,10 +2107,10 @@ def evaluate_session(db: Session, session_id: int):
                 ["warranty"]
             )
 
-            # Overall score includes all weighted requirements.
-            overall_score = (
-                passed_weight / total_weight * 100
-                if total_weight else None
+            # UNKNOWN remains in the denominator and receives no numerator credit.
+            overall_score = calculate_overall_score(
+                requirements,
+                requirement_statuses,
             )
 
             evaluation.technical_score = technical_score
@@ -2166,6 +2196,8 @@ def get_comparison(db: Session, session_id: int):
 
     vendors = db.query(SessionVendor).filter(
         SessionVendor.session_id == session_id
+    ).order_by(
+        SessionVendor.id.asc()
     ).all()
 
     requirements = db.query(ProcurementRequirement).filter(
@@ -2235,10 +2267,11 @@ def get_comparison(db: Session, session_id: int):
         # EVIDENCE COVERAGE AND EVALUATED PASS RATE
         # --------------------------------------------------------
 
-        total_weight = sum(
-            float(requirement.weight or 1.0)
+        requirement_weights = {
+            requirement.id: _requirement_weight(requirement)
             for requirement in requirements
-        )
+        }
+        total_weight = sum(requirement_weights.values())
 
         passed_weight = 0.0
         evaluated_weight = 0.0
@@ -2254,7 +2287,7 @@ def get_comparison(db: Session, session_id: int):
                 requirement.id, "unknown"
             )
 
-            weight = float(requirement.weight or 1.0)
+            weight = requirement_weights[requirement.id]
 
             if result == "pass":
                 passed_weight += weight
@@ -2347,7 +2380,7 @@ def get_comparison(db: Session, session_id: int):
 
     for vendor in vendor_results:
 
-        if vendor["overall_score"] is None:
+        if vendor["recommendation"] == "Not Evaluated":
             vendor["eligibility_status"] = "Not Evaluated"
             vendor["rank"] = None
             vendor["ranking_reason"] = (
@@ -2446,19 +2479,38 @@ def get_comparison(db: Session, session_id: int):
     # --------------------------------------------------------
 
     eligible_vendors.sort(
-        key=lambda item: item["overall_score"],
+        key=lambda item: (
+            item["overall_score"] is not None,
+            item["overall_score"] if item["overall_score"] is not None else 0,
+        ),
         reverse=True
     )
 
-    for rank, vendor in enumerate(eligible_vendors, start=1):
-        vendor["rank"] = rank
+    numeric_rank = 0
+    for vendor in eligible_vendors:
+        if vendor["overall_score"] is None:
+            vendor["rank"] = None
+            vendor["ranking_reason"] = (
+                "Eligible, but cannot be ranked because no positive-weight "
+                "scoring criteria are available."
+            )
+            continue
+
+        numeric_rank += 1
+        vendor["rank"] = numeric_rank
 
     # --------------------------------------------------------
     # PROCUREMENT RECOMMENDATION
     # --------------------------------------------------------
 
-    if eligible_vendors:
-        best_vendor = eligible_vendors[0]
+    ranked_eligible_vendors = [
+        vendor
+        for vendor in eligible_vendors
+        if vendor["overall_score"] is not None
+    ]
+
+    if ranked_eligible_vendors:
+        best_vendor = ranked_eligible_vendors[0]
 
         procurement_recommendation = {
             "status": "vendor_available",
@@ -2476,6 +2528,17 @@ def get_comparison(db: Session, session_id: int):
                 "rank": best_vendor["rank"],
             },
 
+            "vendor_issues": vendor_issues,
+        }
+
+    elif eligible_vendors:
+        procurement_recommendation = {
+            "status": "eligible_but_unranked",
+            "message": (
+                "Eligible vendors are available, but they cannot be ranked "
+                "because there are no positive-weight scoring criteria."
+            ),
+            "recommended_vendor": None,
             "vendor_issues": vendor_issues,
         }
 
