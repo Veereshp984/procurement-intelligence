@@ -9,6 +9,8 @@ from app.services.evaluation_service import (
     infer_unit_from_text,
     get_actual_unit,
     compare_range,
+    evidence_supports_extracted_value,
+    extract_evidence_numeric_measurements,
 )
 from app.services.normalization_service import normalize_unit
 
@@ -343,6 +345,206 @@ def test_rejected_evidence_is_not_used():
 
     assert outcome["result"] == "unknown"
     assert outcome["extracted_data_id"] is None
+
+
+def make_evidence_requirement():
+    return SimpleNamespace(
+        id=501,
+        name="Warranty Coverage",
+        concept="warranty_coverage",
+        expected_value="onsite support",
+        expected_value_data=None,
+        unit=None,
+        value_type="text",
+        comparison_method="set_contains",
+        operator="contains",
+        evidence_required=True,
+    )
+
+
+def make_evidence_field(value, evidence, **overrides):
+    attributes = {
+        "id": 601,
+        "field_name": "warranty_coverage",
+        "extracted_value": value,
+        "normalized_value": None,
+        "unit": None,
+        "normalized_unit": None,
+        "measurement_type": "specification",
+        "confidence_score": 0.95,
+        "evidence_text": evidence,
+        "page_number": 2,
+        "verification_status": "pending",
+    }
+    attributes.update(overrides)
+    return SimpleNamespace(**attributes)
+
+
+@pytest.mark.parametrize("evidence", [None, "", "   "])
+def test_evidence_required_rejects_missing_or_empty_evidence(evidence):
+    field = make_evidence_field("onsite support", evidence)
+    outcome = evaluate_requirement(
+        make_evidence_requirement(),
+        [field],
+    )
+
+    assert outcome["result"] == "unknown"
+
+
+def test_evidence_required_accepts_evidence_supporting_extracted_value():
+    field = make_evidence_field(
+        "onsite support",
+        "Warranty includes onsite support.",
+    )
+    outcome = evaluate_requirement(
+        make_evidence_requirement(),
+        [field],
+    )
+
+    assert outcome["result"] == "pass"
+
+
+def test_unrelated_negation_does_not_invalidate_matching_evidence():
+    field = make_evidence_field(
+        "onsite support",
+        "No issue was found; onsite support is available.",
+    )
+    outcome = evaluate_requirement(
+        make_evidence_requirement(),
+        [field],
+    )
+
+    assert outcome["result"] == "pass"
+
+
+def test_text_evidence_does_not_combine_tokens_from_separate_sentences():
+    field = make_evidence_field(
+        "onsite support",
+        "Warranty includes onsite service. Support may be arranged separately.",
+    )
+
+    assert not evidence_supports_extracted_value(field)
+
+
+def test_evidence_required_rejects_explicitly_contradictory_evidence():
+    field = make_evidence_field(
+        "onsite support",
+        "Warranty does not include onsite support.",
+    )
+    outcome = evaluate_requirement(
+        make_evidence_requirement(),
+        [field],
+    )
+
+    assert outcome["result"] == "unknown"
+
+
+def test_evidence_required_rejects_ambiguous_evidence():
+    field = make_evidence_field(
+        "onsite support",
+        "Support may be available on request.",
+    )
+    outcome = evaluate_requirement(
+        make_evidence_requirement(),
+        [field],
+    )
+
+    assert outcome["result"] == "unknown"
+
+
+def test_evidence_numeric_formatting_difference_is_supported():
+    field = make_evidence_field(
+        "16 GB",
+        "Memory capacity is stated as 16.0 GB.",
+        measurement_type="capacity",
+        unit="GB",
+        normalized_value="16",
+        normalized_unit="GB",
+    )
+
+    assert evidence_supports_extracted_value(field)
+
+
+def test_numeric_evidence_skips_unrelated_number_before_relevant_value():
+    field = make_evidence_field(
+        "16 GB",
+        "The device has 2 USB ports; RAM capacity is 16 GB.",
+        measurement_type="capacity",
+        unit="GB",
+        normalized_value="16",
+        normalized_unit="GB",
+    )
+
+    assert evidence_supports_extracted_value(field)
+
+
+def test_numeric_evidence_with_conflicting_values_is_ambiguous():
+    field = make_evidence_field(
+        "16 GB",
+        "RAM is 16 GB; the replacement RAM is 32 GB.",
+        measurement_type="capacity",
+        unit="GB",
+        normalized_value="16",
+        normalized_unit="GB",
+    )
+
+    assert not evidence_supports_extracted_value(field)
+
+
+def test_evidence_normalized_value_and_compatible_unit_are_supported():
+    field = make_evidence_field(
+        "1 TB",
+        "Memory capacity is 1024 GB.",
+        measurement_type="capacity",
+        unit="TB",
+        normalized_value="1024",
+        normalized_unit="GB",
+    )
+
+    assert evidence_supports_extracted_value(field)
+
+
+@pytest.mark.parametrize(
+    "symbol, expected_unit",
+    [("₹", "inr"), ("$", "usd"), ("€", "eur"), ("£", "gbp")],
+)
+def test_currency_prefix_numeric_evidence_is_parsed(symbol, expected_unit):
+    measurements = extract_evidence_numeric_measurements(
+        f"Quoted price: {symbol}1,25,000"
+    )
+
+    assert len(measurements) == 1
+    assert measurements[0]["value"] == 125000.0
+    assert measurements[0]["unit"] == expected_unit
+
+
+@pytest.mark.parametrize("evidence", [None, "", "RAM is actually 32 GB"])
+def test_evidence_required_false_ignores_evidence_consistency(evidence):
+    requirement = SimpleNamespace(
+        id=502,
+        name="RAM",
+        concept="ram",
+        expected_value="16",
+        expected_value_data=None,
+        unit="GB",
+        value_type="numeric",
+        comparison_method="numeric",
+        operator="==",
+        evidence_required=False,
+    )
+    field = make_evidence_field(
+        "16 GB",
+        evidence,
+        field_name="ram",
+        measurement_type="capacity",
+        unit="GB",
+        normalized_value="16",
+        normalized_unit="GB",
+    )
+
+    outcome = evaluate_requirement(requirement, [field])
+
+    assert outcome["result"] == "pass"
 
 
 # ============================================================

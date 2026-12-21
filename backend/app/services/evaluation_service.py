@@ -1488,6 +1488,194 @@ def get_actual_unit(field):
     return None
 
 
+def evidence_supports_extracted_value(field):
+    """Check that stored evidence text supports the extracted field value."""
+
+    evidence = getattr(field, "evidence_text", None)
+    extracted_value = getattr(field, "extracted_value", None)
+    if not isinstance(evidence, str) or not evidence.strip():
+        return False
+    if extracted_value is None or not str(extracted_value).strip():
+        return False
+
+    measurement_type = normalize_name(
+        getattr(field, "measurement_type", None)
+    )
+    numeric_types = {
+        "numeric", "range", "duration", "capacity", "quantity", "rate",
+        "dimensions", "weight", "frequency", "power", "monetary",
+        "percentage",
+    }
+
+    if measurement_type in numeric_types:
+        expected_unit = normalize_unit(
+            infer_unit_from_text(extracted_value)
+            or getattr(field, "unit", None)
+            or getattr(field, "normalized_unit", None)
+        )
+        return evidence_supports_numeric_value(
+            evidence=evidence,
+            extracted_value=extracted_value,
+            expected_unit=expected_unit,
+            measurement_type=measurement_type,
+        )
+
+    expected_text = normalize_evidence_phrase(extracted_value)
+    evidence_text = normalize_evidence_phrase(evidence)
+    if not expected_text:
+        return False
+
+    expected_tokens = set(expected_text.split())
+    negative_terms = {"not", "no", "without", "excluding", "unavailable", "unsupported", "excluded"}
+    if not (expected_tokens & negative_terms):
+        if (
+            find_negated_required_terms(evidence, extracted_value)
+            or evidence_explicitly_negates_value(evidence, extracted_value)
+        ):
+            return False
+
+    return expected_text in evidence_text
+
+
+def normalize_evidence_phrase(value):
+    text = str(value or "").lower()
+    text = re.sub(r"\bwi[\s-]?fi\b", "wifi", text)
+    return normalize_text(text)
+
+
+def extract_evidence_numeric_measurements(evidence):
+    number = r"([+-]?(?:\d{1,3}(?:,\d{2,3})+|\d+)(?:\.\d+)?)"
+    unit = (
+        r"(business[\s-]+days?|working[\s-]+days?|calendar[\s-]+days?|"
+        r"days?|weeks?|months?|years?|kb|mb|gb|tb|mm|cm|inches?|inch|"
+        r"kg|grams?|g|khz|mhz|ghz|hz|kw|watts?|w|ppm|dpi|"
+        r"pages?\s*/\s*month|pages?\s+per\s+month|sheets?|pages?|"
+        r"seconds?|minutes?|units?|pieces?|pcs|licenses?|inr|usd|eur|gbp|percent|%)"
+    )
+    pattern = re.compile(
+        rf"(?<![\w.]){number}\s*{unit}(?![a-z])",
+        flags=re.IGNORECASE,
+    )
+
+    measurements = []
+    for match in pattern.finditer(str(evidence or "")):
+        raw_value, raw_unit = match.groups()
+        normalized_unit = normalize_unit(raw_unit)
+        if normalized_unit:
+            measurements.append({
+                "value": float(raw_value.replace(",", "")),
+                "unit": normalized_unit,
+                "start": match.start(),
+                "end": match.end(),
+            })
+
+    # Currency symbols precede their numeric value in common source text.
+    prefix_pattern = re.compile(
+        rf"(₹|\$|€|£)\s*{number}",
+        flags=re.IGNORECASE,
+    )
+    prefix_units = {"₹": "inr", "$": "usd", "€": "eur", "£": "gbp"}
+    for match in prefix_pattern.finditer(str(evidence or "")):
+        symbol, raw_value = match.groups()
+        measurements.append({
+            "value": float(raw_value.replace(",", "")),
+            "unit": prefix_units[symbol],
+            "start": match.start(),
+            "end": match.end(),
+        })
+
+    return sorted(measurements, key=lambda item: item["start"])
+
+
+def evidence_supports_numeric_value(
+    evidence,
+    extracted_value,
+    expected_unit,
+    measurement_type,
+):
+    expected_numbers = (
+        [extract_duration_number(extracted_value)]
+        if measurement_type == "duration"
+        else extract_numbers(extracted_value)
+    )
+    if len(expected_numbers) != 1 or expected_numbers[0] is None:
+        return False
+
+    if expected_unit:
+        measurements = [
+            item
+            for item in extract_evidence_numeric_measurements(evidence)
+            if convert_to_common_unit(1, item["unit"])[1]
+            == convert_to_common_unit(1, expected_unit)[1]
+        ]
+        if not measurements:
+            return False
+
+        comparisons = []
+        for item in measurements:
+            result, _ = compare_numeric(
+                actual=item["value"],
+                expected=extracted_value,
+                operator="==",
+                actual_unit=item["unit"],
+                expected_unit=expected_unit,
+                measurement_type=measurement_type,
+            )
+            comparisons.append((item, result))
+
+        # Multiple comparable values are accepted only if every one supports
+        # the extracted value. A matching value cannot disambiguate a conflict.
+        return all(result == "pass" for _, result in comparisons)
+
+    measurements = extract_numbers(evidence)
+    if len(measurements) != 1:
+        return False
+    result, _ = compare_numeric(
+        actual=measurements[0],
+        expected=extracted_value,
+        operator="==",
+        measurement_type=measurement_type,
+    )
+    return result == "pass"
+
+
+def evidence_explicitly_negates_value(evidence, extracted_value):
+    evidence_tokens = normalize_text(evidence).split()
+    value_tokens = normalize_text(extracted_value).split()
+    if not value_tokens:
+        return False
+
+    before_negations = {
+        "not", "no", "without", "excluding", "exclude", "excludes", "lack", "lacks"
+    }
+    after_negations = {"unavailable", "unsupported", "excluded", "absent"}
+
+    for start in range(len(evidence_tokens) - len(value_tokens) + 1):
+        if evidence_tokens[start:start + len(value_tokens)] != value_tokens:
+            continue
+
+        before = evidence_tokens[max(0, start - 4):start]
+        after = evidence_tokens[start + len(value_tokens):start + len(value_tokens) + 4]
+        immediate_negation = bool(before and before[-1] in before_negations)
+        scoped_negation = any(
+            before[index:index + 2] in (
+                ["does", "not"], ["do", "not"], ["not", "include"],
+                ["not", "offer"], ["not", "provide"], ["not", "support"],
+            )
+            for index in range(max(0, len(before) - 1))
+        )
+        if immediate_negation or scoped_negation or after_negations & set(after):
+            return True
+
+        if any(
+            after[index:index + 2] in (["not", "available"], ["not", "included"], ["not", "supported"], ["not", "provided"])
+            for index in range(max(0, len(after) - 1))
+        ):
+            return True
+
+    return False
+
+
 def evaluate_requirement(requirement, extracted_fields):
     """
     Evaluate a requirement using its primary extracted field
@@ -1580,19 +1768,24 @@ def evaluate_requirement(requirement, extracted_fields):
 
     evidence_text = "\n".join(evidence_parts) or None
 
-    # Enforce evidence requirement.
-    if requirement.evidence_required and not evidence_text:
-        return {
-            "result": "unknown",
-            "actual_value": str(actual_value)[:255]
-            if actual_value is not None else None,
-            "explanation": (
-                "Supporting evidence is required but "
-                "was not found."
-            ),
-            "evidence_text": None,
-            "extracted_data_id": primary.id,
-        }
+    # Required evidence must be present and support each contributing field.
+    if requirement.evidence_required:
+        inconsistent_evidence = any(
+            not evidence_supports_extracted_value(field)
+            for field in evidence_candidates
+        )
+        if inconsistent_evidence:
+            return {
+                "result": "unknown",
+                "actual_value": str(actual_value)[:255]
+                if actual_value is not None else None,
+                "explanation": (
+                    "Required evidence is missing, ambiguous, or does not "
+                    "support the extracted vendor value."
+                ),
+                "evidence_text": evidence_text,
+                "extracted_data_id": primary.id,
+            }
 
     if actual_value is None:
         result, explanation = (
