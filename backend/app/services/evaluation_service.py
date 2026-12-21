@@ -2129,6 +2129,33 @@ def evaluate_session(db: Session, session_id: int):
 # ============================================================
 
 
+def _serialize_requirement_result(item, requirement, extracted_data, document):
+    """Serialize an evaluation with its currently linked source record."""
+    return {
+        "requirement_id": item.requirement_id,
+        "result": item.result,
+        "expected_value": item.expected_value,
+        "actual_value": item.actual_value,
+        "explanation": item.explanation,
+        # Existing combined evidence can include supporting candidates too.
+        "evidence_text": item.evidence_text,
+        "extracted_data_id": item.extracted_data_id,
+        "extracted_value": getattr(extracted_data, "extracted_value", None),
+        "normalized_value": getattr(extracted_data, "normalized_value", None),
+        "unit": getattr(extracted_data, "unit", None),
+        "normalized_unit": getattr(extracted_data, "normalized_unit", None),
+        "measurement_type": getattr(extracted_data, "measurement_type", None),
+        "source_evidence_text": getattr(extracted_data, "evidence_text", None),
+        "page_number": getattr(extracted_data, "page_number", None),
+        "source_document_id": getattr(document, "id", None),
+        "original_filename": getattr(document, "original_filename", None),
+        "operator": getattr(requirement, "operator", None),
+        "comparison_method": getattr(requirement, "comparison_method", None),
+        "requirement_unit": getattr(requirement, "unit", None),
+        "expected_value_data": getattr(requirement, "expected_value_data", None),
+    }
+
+
 def get_comparison(db: Session, session_id: int):
     session = db.query(AnalysisSession).filter(
         AnalysisSession.id == session_id
@@ -2177,11 +2204,32 @@ def get_comparison(db: Session, session_id: int):
         requirement_results = []
 
         if evaluation:
-            requirement_results = db.query(
-                RequirementEvaluation
+            linked_results = db.query(
+                RequirementEvaluation,
+                ExtractedVendorData,
+                Document,
+            ).outerjoin(
+                ExtractedVendorData,
+                RequirementEvaluation.extracted_data_id == ExtractedVendorData.id,
+            ).outerjoin(
+                Document,
+                ExtractedVendorData.document_id == Document.id,
             ).filter(
                 RequirementEvaluation.evaluation_id == evaluation.id
             ).all()
+
+            requirements_by_id = {
+                requirement.id: requirement for requirement in requirements
+            }
+            requirement_results = [
+                _serialize_requirement_result(
+                    item,
+                    requirements_by_id.get(item.requirement_id),
+                    extracted_data,
+                    document,
+                )
+                for item, extracted_data, document in linked_results
+            ]
 
         # --------------------------------------------------------
         # EVIDENCE COVERAGE AND EVALUATED PASS RATE
@@ -2196,7 +2244,7 @@ def get_comparison(db: Session, session_id: int):
         evaluated_weight = 0.0
 
         results_by_requirement = {
-            item.requirement_id: item.result
+            item["requirement_id"]: item["result"]
             for item in requirement_results
         }
 
@@ -2281,17 +2329,7 @@ def get_comparison(db: Session, session_id: int):
                 for field in fields
             ],
 
-            "requirement_results": [
-                {
-                    "requirement_id": item.requirement_id,
-                    "result": item.result,
-                    "expected_value": item.expected_value,
-                    "actual_value": item.actual_value,
-                    "explanation": item.explanation,
-                    "evidence_text": item.evidence_text,
-                }
-                for item in requirement_results
-            ],
+            "requirement_results": requirement_results,
         })
 
     # --------------------------------------------------------
@@ -2469,6 +2507,9 @@ def get_comparison(db: Session, session_id: int):
                 "category": requirement.category,
                 "expected_value": requirement.expected_value,
                 "operator": requirement.operator,
+                "comparison_method": requirement.comparison_method,
+                "unit": requirement.unit,
+                "expected_value_data": requirement.expected_value_data,
                 "weight": requirement.weight,
                 "is_mandatory": requirement.is_mandatory,
             }

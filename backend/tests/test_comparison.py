@@ -11,8 +11,272 @@ from app.services.evaluation_service import (
     compare_range,
     evidence_supports_extracted_value,
     extract_evidence_numeric_measurements,
+    _serialize_requirement_result,
 )
 from app.services.normalization_service import normalize_unit
+from app.services.evaluation_service import get_comparison
+from app.models.analysis_session import AnalysisSession
+from app.models.document import Document
+from app.models.extracted_vendor_data import ExtractedVendorData
+from app.models.procurement_requirement import ProcurementRequirement
+from app.models.requirement_evaluation import RequirementEvaluation
+from app.models.requirement_evaluations import Evaluation
+from app.models.session_vendor import SessionVendor
+
+
+class ComparisonQueryStub:
+    def __init__(self, entities, data, counters):
+        self.entities = entities
+        self.data = data
+        self.counters = counters
+
+    def filter(self, *args):
+        return self
+
+    def order_by(self, *args):
+        return self
+
+    def outerjoin(self, *args):
+        join_index = self.counters["outerjoins"]
+        expected_joins = (
+            (
+                ExtractedVendorData,
+                "requirement_evaluations.extracted_data_id = "
+                "extracted_vendor_data.id",
+            ),
+            (
+                Document,
+                "extracted_vendor_data.document_id = documents.id",
+            ),
+        )
+        assert join_index < len(expected_joins), "Unexpected extra outer join"
+        expected_model, expected_condition = expected_joins[join_index]
+        assert len(args) == 2
+        assert args[0] is expected_model
+        assert str(args[1]) == expected_condition
+        self.counters["outerjoins"] += 1
+        return self
+
+    def all(self):
+        if self.entities == (RequirementEvaluation, ExtractedVendorData, Document):
+            return self.data["joined_results"]
+        if self.entities == (SessionVendor,):
+            return [self.data["vendor"]]
+        if self.entities == (ProcurementRequirement,):
+            return [self.data["requirement"]]
+        if self.entities == (Document,):
+            return [self.data["document"]] if self.data["document"] else []
+        if self.entities == (ExtractedVendorData,):
+            return [self.data["extracted"]] if self.data["extracted"] else []
+        raise AssertionError(f"Unexpected query entities: {self.entities}")
+
+    def first(self):
+        if self.entities == (AnalysisSession,):
+            return self.data["session"]
+        if self.entities == (Evaluation,):
+            return self.data["evaluation"]
+        raise AssertionError(f"Unexpected first() query: {self.entities}")
+
+
+class ComparisonDatabaseStub:
+    def __init__(self, data):
+        self.data = data
+        self.counters = {"outerjoins": 0}
+
+    def query(self, *entities):
+        return ComparisonQueryStub(entities, self.data, self.counters)
+
+
+def make_get_comparison_fixture(extracted=True, document=True):
+    requirement = SimpleNamespace(
+        id=11, name="RAM", category="technical", expected_value="16 GB",
+        operator=">=", comparison_method="numeric", unit="GB",
+        expected_value_data={"minimum": 16}, weight=1.0, is_mandatory=True,
+    )
+    extraction = SimpleNamespace(
+        id=21, document_id=31, field_name="ram", extracted_value="16 GB",
+        normalized_value="16", unit="GB", normalized_unit="GB",
+        measurement_type="capacity", confidence_score=0.95,
+        evidence_text="Memory capacity is 16 GB.", page_number=4,
+    ) if extracted else None
+    source_document = SimpleNamespace(
+        id=31, session_id=7, vendor_id=5, original_filename="offer.pdf",
+    ) if document else None
+    result = SimpleNamespace(
+        requirement_id=11, result="pass", expected_value="16 GB",
+        actual_value="16", explanation="Value meets requirement.",
+        evidence_text="ram: Memory capacity is 16 GB.",
+        extracted_data_id=21 if extracted else 404,
+    )
+    return {
+        "session": SimpleNamespace(id=7),
+        "vendor": SimpleNamespace(id=5, vendor_name="Acme"),
+        "requirement": requirement,
+        "evaluation": SimpleNamespace(
+            id=41, overall_score=90.0, technical_score=90.0,
+            commercial_score=80.0, delivery_score=85.0,
+            warranty_score=75.0, summary="Strong offer.",
+            recommendation="Recommended",
+        ),
+        "extracted": extraction,
+        "document": source_document,
+        "joined_results": [
+            (result, extraction, source_document if extraction else None)
+        ],
+    }
+
+
+def test_get_comparison_returns_traceability_and_existing_fields():
+    db = ComparisonDatabaseStub(make_get_comparison_fixture())
+
+    response = get_comparison(db, 7)
+
+    assert response["requirements"] == [{
+        "id": 11, "name": "RAM", "category": "technical",
+        "expected_value": "16 GB", "operator": ">=",
+        "comparison_method": "numeric", "unit": "GB",
+        "expected_value_data": {"minimum": 16}, "weight": 1.0,
+        "is_mandatory": True,
+    }]
+    vendor = response["vendors"][0]
+    requirement_result = vendor["requirement_results"][0]
+    assert requirement_result["extracted_data_id"] == 21
+    assert requirement_result["extracted_value"] == "16 GB"
+    assert requirement_result["normalized_value"] == "16"
+    assert requirement_result["unit"] == "GB"
+    assert requirement_result["normalized_unit"] == "GB"
+    assert requirement_result["page_number"] == 4
+    assert requirement_result["source_document_id"] == 31
+    assert requirement_result["original_filename"] == "offer.pdf"
+    assert requirement_result["result"] == "pass"
+    assert requirement_result["expected_value"] == "16 GB"
+    assert requirement_result["actual_value"] == "16"
+    assert requirement_result["explanation"] == "Value meets requirement."
+    assert requirement_result["evidence_text"] == "ram: Memory capacity is 16 GB."
+    assert requirement_result["operator"] == ">="
+    assert requirement_result["comparison_method"] == "numeric"
+    assert requirement_result["requirement_unit"] == "GB"
+    assert requirement_result["expected_value_data"] == {"minimum": 16}
+    assert db.counters["outerjoins"] == 2
+
+
+def test_get_comparison_handles_missing_extracted_data():
+    db = ComparisonDatabaseStub(make_get_comparison_fixture(extracted=False))
+
+    result = get_comparison(db, 7)["vendors"][0]["requirement_results"][0]
+
+    assert result["extracted_data_id"] == 404
+    assert result["extracted_value"] is None
+    assert result["normalized_value"] is None
+    assert result["source_document_id"] is None
+    assert result["original_filename"] is None
+
+
+def test_get_comparison_handles_missing_document():
+    db = ComparisonDatabaseStub(make_get_comparison_fixture(document=False))
+
+    result = get_comparison(db, 7)["vendors"][0]["requirement_results"][0]
+
+    assert result["extracted_data_id"] == 21
+    assert result["extracted_value"] == "16 GB"
+    assert result["page_number"] == 4
+    assert result["source_document_id"] is None
+    assert result["original_filename"] is None
+
+
+def make_traceability_records(extracted_data=None, document=None, requirement=None):
+    item = SimpleNamespace(
+        requirement_id=11,
+        result="pass",
+        expected_value="16 GB",
+        actual_value="16",
+        explanation="Value meets requirement.",
+        evidence_text="ram: Memory capacity is 16 GB.",
+        extracted_data_id=21 if extracted_data is not None else None,
+    )
+    requirement = requirement or SimpleNamespace(
+        operator=">=",
+        comparison_method="numeric",
+        unit="GB",
+        expected_value_data={"minimum": 16},
+    )
+    return _serialize_requirement_result(item, requirement, extracted_data, document)
+
+
+def test_comparison_traceability_includes_linked_extraction_and_document():
+    extracted = SimpleNamespace(
+        extracted_value="16 GB", normalized_value="16", unit="GB",
+        normalized_unit="GB", measurement_type="capacity",
+        evidence_text="Memory capacity is 16 GB.", page_number=4,
+    )
+    document = SimpleNamespace(id=31, original_filename="offer.pdf")
+
+    result = make_traceability_records(extracted, document)
+
+    assert result["extracted_data_id"] == 21
+    assert result["extracted_value"] == "16 GB"
+    assert result["normalized_value"] == "16"
+    assert result["unit"] == "GB"
+    assert result["normalized_unit"] == "GB"
+    assert result["measurement_type"] == "capacity"
+    assert result["source_evidence_text"] == "Memory capacity is 16 GB."
+    assert result["page_number"] == 4
+    assert result["source_document_id"] == 31
+    assert result["original_filename"] == "offer.pdf"
+    assert result["operator"] == ">="
+    assert result["comparison_method"] == "numeric"
+    assert result["requirement_unit"] == "GB"
+    assert result["expected_value_data"] == {"minimum": 16}
+    # Existing response fields remain present and unchanged.
+    assert result["result"] == "pass"
+    assert result["expected_value"] == "16 GB"
+    assert result["actual_value"] == "16"
+    assert result["explanation"] == "Value meets requirement."
+    assert result["evidence_text"] == "ram: Memory capacity is 16 GB."
+
+
+def test_comparison_traceability_handles_missing_extracted_record():
+    result = make_traceability_records()
+
+    assert result["extracted_data_id"] is None
+    for key in (
+        "extracted_value", "normalized_value", "unit", "normalized_unit",
+        "measurement_type", "source_evidence_text", "page_number",
+        "source_document_id", "original_filename",
+    ):
+        assert result[key] is None
+
+
+def test_comparison_traceability_handles_missing_document():
+    extracted = SimpleNamespace(
+        extracted_value="16 GB", normalized_value=None, unit="GB",
+        normalized_unit=None, measurement_type=None,
+        evidence_text="Memory capacity is 16 GB.", page_number=None,
+    )
+
+    result = make_traceability_records(extracted, None)
+
+    assert result["extracted_value"] == "16 GB"
+    assert result["source_document_id"] is None
+    assert result["original_filename"] is None
+    assert result["page_number"] is None
+    assert result["normalized_value"] is None
+
+
+def test_comparison_traceability_handles_missing_optional_metadata():
+    extracted = SimpleNamespace(extracted_value="16 GB")
+
+    result = make_traceability_records(extracted, SimpleNamespace(id=31))
+
+    assert result["extracted_value"] == "16 GB"
+    assert result["normalized_value"] is None
+    assert result["unit"] is None
+    assert result["normalized_unit"] is None
+    assert result["measurement_type"] is None
+    assert result["source_evidence_text"] is None
+    assert result["page_number"] is None
+    assert result["source_document_id"] == 31
+    assert result["original_filename"] is None
 
 # ============================================================
 # 1. BASIC TEXT COMPARISON TESTS
