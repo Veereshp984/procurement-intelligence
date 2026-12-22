@@ -47,3 +47,6 @@ reportlab
 # ==========================================
 pytest
 pytest-asyncio
+
+rank-bm25
+sentence-transformers

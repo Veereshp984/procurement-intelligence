@@ -7,6 +7,7 @@ def test_answer_generator():
         {
             "document_id": 2,
             "chunk_index": 1,
+            "source_type": "document",
             "content": "Processor: Intel Core i7-1365U, 10 cores. Memory: 16 GB DDR5 RAM."
         }
     ]

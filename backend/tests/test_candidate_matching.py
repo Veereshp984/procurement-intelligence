@@ -77,12 +77,25 @@ def test_related_coverage_fields_are_supporting_candidates():
         candidate["field"].field_name: candidate["match_role"]
         for candidate in candidates
     }
+    candidate_scores = {
+        candidate["field"].field_name: candidate["score"]
+        for candidate in candidates
+    }
 
     assert candidate_roles == {
         "warranty_coverage": "primary",
         "warranty_parts_coverage": "supporting",
         "warranty_labour_coverage": "supporting",
     }
+    assert candidate_scores["warranty_parts_coverage"] == 0.50
+    assert candidate_scores["warranty_labour_coverage"] == 0.50
+
+    candidate_types = {
+        candidate["field"].field_name: candidate["match_type"]
+        for candidate in candidates
+    }
+    assert candidate_types["warranty_parts_coverage"] == "qualified_support"
+    assert candidate_types["warranty_labour_coverage"] == "qualified_support"
 
 
 def test_unrelated_warranty_fields_are_excluded():
@@ -94,6 +107,8 @@ def test_unrelated_warranty_fields_are_excluded():
         make_field(3, "warranty_response_time", "duration"),
         make_field(4, "warranty_resolution_time", "duration"),
         make_field(5, "printer_speed", "rate"),
+        make_field(6, "warranty_claim_process"),
+        make_field(7, "warranty_payment_terms"),
     ]
 
     candidates = find_extracted_candidates(

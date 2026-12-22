@@ -7,6 +7,7 @@ from app.services.evaluation_service import (
     compare_text,
     evaluate_requirement,
     infer_unit_from_text,
+    get_actual_value,
     get_actual_unit,
     compare_range,
     evidence_supports_extracted_value,
@@ -34,6 +35,7 @@ class ComparisonQueryStub:
         self.entities = entities
         self.data = data
         self.counters = counters
+        self.join_index = 0
 
     def filter(self, *args):
         return self
@@ -42,7 +44,6 @@ class ComparisonQueryStub:
         return self
 
     def outerjoin(self, *args):
-        join_index = self.counters["outerjoins"]
         expected_joins = (
             (
                 ExtractedVendorData,
@@ -54,11 +55,12 @@ class ComparisonQueryStub:
                 "extracted_vendor_data.document_id = documents.id",
             ),
         )
-        assert join_index < len(expected_joins), "Unexpected extra outer join"
-        expected_model, expected_condition = expected_joins[join_index]
+        assert self.join_index < len(expected_joins), "Unexpected extra outer join"
+        expected_model, expected_condition = expected_joins[self.join_index]
         assert len(args) == 2
         assert args[0] is expected_model
         assert str(args[1]) == expected_condition
+        self.join_index += 1
         self.counters["outerjoins"] += 1
         return self
 
@@ -360,8 +362,14 @@ def test_vendors_with_different_coverage_keep_overall_score_ranking():
     }
 
     response = get_comparison(ComparisonDatabaseStub(data), 7)
-    lower, higher = response["vendors"]
+    vendors_by_name = {
+        vendor["vendor_name"]: vendor for vendor in response["vendors"]
+    }
+    lower = vendors_by_name["Lower overall"]
+    higher = vendors_by_name["Higher overall"]
 
+    assert lower["overall_score"] == 60.0
+    assert higher["overall_score"] == 80.0
     assert lower["evidence_coverage"] == 50.0
     assert lower["evaluated_pass_rate"] == 100.0
     assert higher["evidence_coverage"] == 100.0
@@ -496,6 +504,43 @@ def test_numeric_scores_preserve_existing_recommendation_contract():
     assert recommendation["status"] == "vendor_available"
     assert recommendation["recommended_vendor"]["vendor_name"] == "Vendor 2"
     assert recommendation["recommended_vendor"]["overall_score"] == 95.0
+
+
+def test_get_comparison_orders_mixed_eligibility_groups_stably():
+    statuses = [
+        "pass", "pass", "unknown", "fail", "pass",
+        "pass", "unknown", "fail", "pass", "pass",
+    ]
+    data = _comparison_data_for_scores(
+        [None, 50.0, 80.0, 70.0, 25.0, 90.0, 60.0, 40.0, None, 10.0],
+        statuses,
+    )
+    # Vendors 5 and 10 have not been evaluated; their supplied score is ignored.
+    data["evaluations"][4] = None
+    data["evaluations"][9] = None
+    data["joined_results_by_vendor"] = [
+        result_rows
+        for index, result_rows in enumerate(data["joined_results_by_vendor"])
+        if index not in {4, 9}
+    ]
+
+    response = get_comparison(ComparisonDatabaseStub(data), 7)
+    vendors = response["vendors"]
+
+    assert [vendor["vendor_name"] for vendor in vendors] == [
+        "Vendor 6", "Vendor 2", "Vendor 1", "Vendor 9",
+        "Vendor 3", "Vendor 7", "Vendor 4", "Vendor 8",
+        "Vendor 5", "Vendor 10",
+    ]
+    assert [vendor["eligibility_status"] for vendor in vendors] == [
+        "Eligible", "Eligible", "Eligible", "Eligible",
+        "Insufficient Data", "Insufficient Data",
+        "Disqualified", "Disqualified",
+        "Not Evaluated", "Not Evaluated",
+    ]
+    assert [vendor["rank"] for vendor in vendors] == [
+        1, 2, None, None, None, None, None, None, None, None,
+    ]
 
 
 @pytest.mark.parametrize(

@@ -299,6 +299,7 @@ def find_extracted_candidates(requirement, extracted_fields):
         best_score = 0.0
         match_type = None
         match_role = None
+        qualified_support_match = False
 
         if field_name in search_aliases:
             is_direct_name_match = field_name in requirement_names
@@ -327,16 +328,42 @@ def find_extracted_candidates(requirement, extracted_fields):
                         )
                     )
 
+                meaningful_requirement_tokens = (
+                    name_tokens - generic_tokens
+                )
+                meaningful_field_tokens = field_tokens - generic_tokens
+                has_qualified_support = bool(
+                    meaningful_requirement_tokens
+                    and meaningful_requirement_tokens.issubset(
+                        meaningful_field_tokens
+                    )
+                    and meaningful_field_tokens
+                    - meaningful_requirement_tokens
+                )
+                qualified_support_match = (
+                    qualified_support_match or has_qualified_support
+                )
+
                 # Use meaningful token overlap for supporting matches.
                 # Fuzzy similarity alone must not establish relevance.
                 score = overlap_score
 
                 if score > best_score:
                     best_score = score
-                    match_type = "name_similarity"
+                    match_type = (
+                        "qualified_support"
+                        if has_qualified_support
+                        else "name_similarity"
+                    )
                     match_role = "supporting"
 
-        if best_score >= MIN_CANDIDATE_RELEVANCE:
+        if (
+            best_score >= MIN_CANDIDATE_RELEVANCE
+            or qualified_support_match
+        ):
+            if qualified_support_match and best_score < MIN_CANDIDATE_RELEVANCE:
+                match_type = "qualified_support"
+                match_role = "supporting"
             candidates.append({
                 "field": field,
                 "score": round(best_score, 3),
@@ -2566,6 +2593,34 @@ def get_comparison(db: Session, session_id: int):
             "vendor_issues": vendor_issues,
         }
 
+    eligible_numeric_vendors = [
+        vendor for vendor in eligible_vendors
+        if vendor["overall_score"] is not None
+    ]
+    eligible_unranked_vendors = [
+        vendor for vendor in eligible_vendors
+        if vendor["overall_score"] is None
+    ]
+    insufficient_data_vendors = [
+        vendor for vendor in vendor_results
+        if vendor["eligibility_status"] == "Insufficient Data"
+    ]
+    disqualified_vendors = [
+        vendor for vendor in vendor_results
+        if vendor["eligibility_status"] == "Disqualified"
+    ]
+    not_evaluated_vendors = [
+        vendor for vendor in vendor_results
+        if vendor["eligibility_status"] == "Not Evaluated"
+    ]
+    ordered_vendor_results = (
+        eligible_numeric_vendors
+        + eligible_unranked_vendors
+        + insufficient_data_vendors
+        + disqualified_vendors
+        + not_evaluated_vendors
+    )
+
     # --------------------------------------------------------
     # FINAL RESPONSE
     # --------------------------------------------------------
@@ -2589,7 +2644,7 @@ def get_comparison(db: Session, session_id: int):
             for requirement in requirements
         ],
 
-        "vendors": vendor_results,
+        "vendors": ordered_vendor_results,
 
         "procurement_recommendation": procurement_recommendation,
     }
