@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.models.session_vendor import SessionVendor
 from app.models.document import Document
+from app.models.procurement_requirement import ProcurementRequirement
 from app.models.extracted_vendor_data import ExtractedVendorData
 from app.ai.extraction.vendor_data_extractor import extract_vendor_data
 from app.services.normalization_service import normalize_and_save_document_data
@@ -65,7 +66,18 @@ def extract_and_save_vendor_data(db: Session, document_id: int):
         if not document.extracted_text:
             raise ValueError("Document has no extracted text")
 
-        result = extract_vendor_data(document.extracted_text)
+        requirements = db.query(ProcurementRequirement).filter(
+            ProcurementRequirement.session_id == document.session_id
+        ).all()
+        requirement_names = list(dict.fromkeys(
+            requirement.concept or requirement.name
+            for requirement in requirements
+        ))
+
+        result = extract_vendor_data(
+            document.extracted_text,
+            requirement_names,
+        )
 
 
         db.query(ExtractedVendorData).filter(

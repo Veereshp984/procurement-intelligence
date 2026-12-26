@@ -1,3 +1,4 @@
+from app.ai.extraction.compact_prompts import requirement_prompt
 import json
 from groq import Groq
 
@@ -653,7 +654,8 @@ DOCUMENT TEXT
 """
 
 
-    
+   
+   prompt = requirement_prompt(document_text)
    response = create_chat_completion(
       client,
       messages=[

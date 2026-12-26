@@ -415,7 +415,20 @@ def bulk_create_requirements(
             detail="At least one requirement is required"
         )
 
+    if db.query(Evaluation.id).filter(
+        Evaluation.session_id == session_id
+    ).first():
+        raise HTTPException(
+            status_code=409,
+            detail="Requirements cannot be replaced because evaluations already exist. Reset evaluations first."
+        )
+
     try:
+        # The reviewed list replaces what /extract already saved.
+        db.query(ProcurementRequirement).filter(
+            ProcurementRequirement.session_id == session_id
+        ).delete(synchronize_session=False)
+
         requirements = [
             ProcurementRequirement(
                 session_id=session_id,

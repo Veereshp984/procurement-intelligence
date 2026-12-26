@@ -1,3 +1,4 @@
+from app.ai.extraction.compact_prompts import vendor_prompt
 
 import json
 import re
@@ -276,11 +277,14 @@ def recover_field_evidence(
 
 
 def extract_vendor_data(
-    document_text: str
+    document_text: str,
+    requirement_names: list[str] | None = None,
 ) -> VendorDataExtractionResponse:
 
     if not document_text or not document_text.strip():
         raise ValueError("Document text cannot be empty")
+
+    names = ", ".join(requirement_names or []) or "none provided"
 
     prompt = f"""
 You are an expert procurement document extraction engine.
@@ -325,6 +329,10 @@ Discover relevant fields dynamically from the document itself.
 8. Preserve the original meaning of extracted values.
 
 9. Use snake_case for field_name.
+
+   The buyer's requirement names are: {names}
+   When a vendor value answers one of them, use that exact string
+   as field_name. Never add or change a value to match a name.
 
 10. Extract multiple distinct values separately when appropriate.
 
@@ -971,6 +979,7 @@ DOCUMENT TO ANALYZE
 """
 
     
+    prompt = vendor_prompt(document_text, names)
     response = create_chat_completion(
     client,
     messages=[

@@ -141,11 +141,10 @@ def is_measurement_compatible(requirement, field) -> bool:
         "numeric": {
             "capacity", "quantity", "rate", "dimensions",
             "weight", "frequency", "power",
-            "monetary", "percentage", "specification",
+            "monetary", "percentage", "specification", "duration",
         },
         "duration": {"duration", "specification"},
         "boolean": {"specification"},
-        "text": {"specification", ""},
         "set": {"specification"},
         "range": {
             "capacity", "quantity", "rate", "dimensions",
@@ -965,11 +964,24 @@ def compare_text(actual, expected, operator):
         unknown - Evidence is missing or insufficient.
     """
 
+    expected = re.sub(
+        r"\s+or\s+(?:an?\s+)?equivalent\b", "", str(expected or ""),
+        flags=re.IGNORECASE,
+    )
+
     actual_text = normalize_text(actual)
     expected_text = normalize_text(expected)
 
     if not actual_text or not expected_text:
         return "unknown", "Text evidence is missing"
+
+    size = r"(\d+)\s*[x×]\s*(\d+)\s*dpi"
+    wanted = re.search(size, expected, re.IGNORECASE)
+    offered = re.findall(size, str(actual), re.IGNORECASE)
+    if operator in ("contains", "semantic_equivalent") and wanted and len(set(offered)) == 1:
+        if all(int(a) >= int(e) for a, e in zip(offered[0], wanted.groups())):
+            return "pass", "Vendor resolution meets the required resolution."
+        return "fail", "Vendor resolution is below the required resolution."
 
     # Boolean-aware comparison.
     actual_bool = normalize_boolean(actual)
@@ -1095,6 +1107,13 @@ def compare_text(actual, expected, operator):
             return (
                 "pass",
                 "Vendor evidence contains all required terms."
+            )
+
+        if re.search(r"\bonly\b", str(actual), re.IGNORECASE):
+            return (
+                "fail",
+                "Vendor states these only; missing: "
+                + ", ".join(sorted(missing_terms)),
             )
 
         return (
@@ -1526,6 +1545,20 @@ def get_actual_unit(field):
     return None
 
 
+def find_source_line(document_text, value):
+    """Return the first document line that contains the value verbatim."""
+    wanted = " ".join(str(value or "").split()).casefold()
+    if not wanted:
+        return None
+
+    pattern = re.compile(rf"(?<![\w.,]){re.escape(wanted)}(?![\w])")
+    for line in str(document_text or "").splitlines():
+        if pattern.search(" ".join(line.split()).casefold()):
+            return line.strip()
+
+    return None
+
+
 def evidence_supports_extracted_value(field):
     """Check that stored evidence text supports the extracted field value."""
 
@@ -1625,6 +1658,25 @@ def extract_evidence_numeric_measurements(evidence):
     return sorted(measurements, key=lambda item: item["start"])
 
 
+def measurement_labels(evidence, measurement):
+    """Return the descriptive words in the clause holding a measurement."""
+    separator = re.compile(r"[;|\n+]|[,.](?=\s)|\band\b", re.IGNORECASE)
+    text = str(evidence or "")
+    start, end = 0, len(text)
+    for match in separator.finditer(text):
+        if match.end() <= measurement["start"]:
+            start = match.end()
+        elif match.start() >= measurement["end"]:
+            end = match.start()
+            break
+
+    clause = (
+        text[start:measurement["start"]] + " " + text[measurement["end"]:end]
+    )
+    filler = {"is", "are", "the", "of", "with", "a", "an", "up", "to"}
+    return set(re.findall(r"[a-z]+", clause.lower())) - filler
+
+
 def evidence_supports_numeric_value(
     evidence,
     extracted_value,
@@ -1636,8 +1688,34 @@ def evidence_supports_numeric_value(
         if measurement_type == "duration"
         else extract_numbers(extracted_value)
     )
+    stated = [
+        item["value"]
+        for item in extract_evidence_numeric_measurements(extracted_value)
+    ]
+    if measurement_type != "duration" and len(stated) == 1:
+        expected_numbers = stated
+
     if len(expected_numbers) != 1 or expected_numbers[0] is None:
         return False
+
+    number = expected_numbers[0]
+    if measurement_type == "quantity" and number.is_integer() and re.search(
+        rf"\b(?:quantity|qty|supply of)\s*:?\s*{int(number)}(?![\w.,/-])",
+        str(evidence),
+        re.IGNORECASE,
+    ):
+        return True
+
+    if measurement_type == "monetary" and re.fullmatch(
+        r"\s*[\d,]+(?:\.\d+)?\s*", str(evidence)
+    ):
+        return extract_numbers(evidence) == [number]
+
+    # Price: the currency is often in the column header, as in "Price (INR)".
+    if measurement_type == "monetary" and re.search(
+        r"₹|\$|€|£|\b(?:inr|rs|usd|eur|gbp)\b", str(evidence), re.IGNORECASE
+    ):
+        return set(extract_numbers(evidence)) == {expected_numbers[0]}
 
     if expected_unit:
         measurements = [
@@ -1646,6 +1724,15 @@ def evidence_supports_numeric_value(
             if convert_to_common_unit(1, item["unit"])[1]
             == convert_to_common_unit(1, expected_unit)[1]
         ]
+        offered = [
+            item for item in measurements
+            if not re.search(
+                r"\b(?:minimum|maximum|required|at least)\s*:?\s*$",
+                str(evidence)[:item["start"]],
+                re.IGNORECASE,
+            )
+        ]
+        measurements = offered or measurements
         if not measurements:
             return False
 
@@ -1653,7 +1740,7 @@ def evidence_supports_numeric_value(
         for item in measurements:
             result, _ = compare_numeric(
                 actual=item["value"],
-                expected=extracted_value,
+                expected=expected_numbers[0],
                 operator="==",
                 actual_unit=item["unit"],
                 expected_unit=expected_unit,
@@ -1661,9 +1748,24 @@ def evidence_supports_numeric_value(
             )
             comparisons.append((item, result))
 
-        # Multiple comparable values are accepted only if every one supports
-        # the extracted value. A matching value cannot disambiguate a conflict.
-        return all(result == "pass" for _, result in comparisons)
+        # Source text often lists other values in the same unit (RAM and
+        # storage in GB). A different figure is a conflict only if it is
+        # unlabelled or shares a label with the supporting figure.
+        supporting = [item for item, result in comparisons if result == "pass"]
+        if not supporting:
+            return False
+
+        supporting_labels = set().union(
+            *(measurement_labels(evidence, item) for item in supporting)
+        )
+        return all(
+            result == "pass"
+            or (
+                measurement_labels(evidence, item)
+                and not measurement_labels(evidence, item) & supporting_labels
+            )
+            for item, result in comparisons
+        )
 
     measurements = extract_numbers(evidence)
     if len(measurements) != 1:
@@ -1714,6 +1816,50 @@ def evidence_explicitly_negates_value(evidence, extracted_value):
     return False
 
 
+PAYMENT_CLAUSE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*%\s*(within|after)\s+(\d+)\s*days",
+    re.IGNORECASE,
+)
+
+
+def evaluate_payment_term(expected_value, document_text):
+    """
+    Compare a "90% within 30 days" style requirement with the vendor's terms.
+
+    Returns None when the requirement or the document has no such clause.
+    """
+
+    def clauses(text):
+        return {
+            (float(percent), word.lower(), int(days))
+            for percent, word, days in PAYMENT_CLAUSE.findall(
+                " ".join(str(text or "").split())
+            )
+        }
+
+    required = clauses(expected_value)
+    offered = clauses(document_text)
+    if len(required) != 1 or not offered:
+        return None
+
+    percent, word, days = next(iter(required))
+    same_timing = {item for item in offered if item[1] == word}
+
+    if same_timing == {(percent, word, days)}:
+        result = "pass"
+        note = "Percentage and timing match. Check any other conditions."
+    elif len(same_timing) == 1 or any(item[0] == 100 for item in offered):
+        result = "fail"
+        note = "Vendor's payment percentage or timing differs."
+    else:
+        return None
+
+    terms = "; ".join(
+        f"{p:g}% {w} {d} days" for p, w, d in sorted(same_timing or offered)
+    )
+    return {"result": result, "actual_value": terms, "explanation": note}
+
+
 def evaluate_requirement(requirement, extracted_fields):
     """
     Evaluate a requirement using its primary extracted field
@@ -1759,6 +1905,10 @@ def evaluate_requirement(requirement, extracted_fields):
     ).lower()
 
     operator = requirement.operator or "="
+
+    # Threshold operators only make sense as numeric comparisons.
+    if comparison_method == "semantic_text" and operator in {">", ">=", "<", "<="}:
+        comparison_method = "numeric"
 
     # Supporting evidence is used only for textual comparisons.
     textual_methods = {
@@ -2055,6 +2205,17 @@ def evaluate_session(db: Session, session_id: int):
                     ExtractedVendorData.id.asc()
                 ).all()
 
+            document_texts = {
+                document.id: document.extracted_text
+                for document in documents
+            }
+            for field in extracted_fields:
+                if not (field.evidence_text or "").strip():
+                    field.evidence_text = find_source_line(
+                        document_texts.get(field.document_id),
+                        field.extracted_value,
+                    )
+
             evaluation = db.query(Evaluation).filter(
                 Evaluation.session_id == session_id,
                 Evaluation.vendor_id == vendor.id
@@ -2090,6 +2251,13 @@ def evaluate_session(db: Session, session_id: int):
                     requirement,
                     extracted_fields
                 )
+
+                payment = evaluate_payment_term(
+                    requirement.expected_value,
+                    "\n".join(text or "" for text in document_texts.values()),
+                )
+                if payment:
+                    outcome.update(payment)
 
                 result = outcome["result"]
 
@@ -2592,6 +2760,51 @@ def get_comparison(db: Session, session_id: int):
 
             "vendor_issues": vendor_issues,
         }
+
+    # Nobody is eligible yet: name the closest vendor that has failed no
+    # mandatory requirement and passed more than half of them.
+    if not eligible_vendors:
+        mandatory_ids = {item.id for item in mandatory_requirements}
+        candidates = [
+            vendor for vendor in vendor_results
+            if vendor["eligibility_status"] == "Insufficient Data"
+            and vendor["overall_score"] is not None
+            and sum(
+                1 for item in vendor["requirement_results"]
+                if item["requirement_id"] in mandatory_ids
+                and item["result"] == "pass"
+            ) * 2 > len(mandatory_ids)
+        ]
+        best_score = max(
+            (vendor["overall_score"] for vendor in candidates), default=None
+        )
+        leaders = [
+            vendor for vendor in candidates
+            if vendor["overall_score"] == best_score
+        ]
+
+        # A tie is left for the buyer to decide.
+        if len(leaders) == 1:
+            leader = leaders[0]
+            pending = next(
+                [issue["requirement"] for issue in entry["issues"]]
+                for entry in vendor_issues
+                if entry["vendor_id"] == leader["vendor_id"]
+            )
+            procurement_recommendation.update({
+                "status": "conditional_recommendation",
+                "message": (
+                    f"Conditionally recommended: {leader['vendor_name']}, "
+                    f"pending confirmation of: {', '.join(pending)}. "
+                    "Not yet eligible."
+                ),
+                "conditional_vendor": {
+                    "vendor_id": leader["vendor_id"],
+                    "vendor_name": leader["vendor_name"],
+                    "overall_score": leader["overall_score"],
+                    "pending": pending,
+                },
+            })
 
     eligible_numeric_vendors = [
         vendor for vendor in eligible_vendors

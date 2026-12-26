@@ -219,10 +219,13 @@ function Overview({ comparison, isLoading, sessionId, setSessionId }) {
                     className="mx-auto text-amber-500"
                   />
                   <p className="mt-3 font-medium text-gray-800">
-                    No vendor recommendation available
+                    {recommendation?.conditional_vendor
+                      ? `Conditional: ${recommendation.conditional_vendor.vendor_name}`
+                      : "No vendor recommendation available"}
                   </p>
                   <p className="mt-1 text-sm text-gray-500">
-                    Complete vendor evaluation to view the recommendation.
+                    {recommendation?.message ||
+                      "Complete vendor evaluation to view the recommendation."}
                   </p>
                 </div>
               )}
