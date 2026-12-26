@@ -1,5 +1,6 @@
 
 import json
+import re
 
 from groq import Groq
 
@@ -8,6 +9,270 @@ from app.schemas.vendor_data import VendorDataExtractionResponse
 from app.core.llm_service import create_chat_completion
 
 client = Groq(api_key=settings.GROQ_API_KEY)
+
+
+_EVIDENCE_CONTEXT_TOKENS = {
+    "buyer", "customer", "requirement", "required", "vendor", "offer",
+    "offered", "response", "specification", "specifications", "value",
+    "item", "field", "table",
+}
+
+
+def _evidence_words(text):
+    return " ".join(re.findall(r"[a-z0-9]+", str(text or "").casefold()))
+
+
+def _contains_evidence_phrase(text, phrase):
+    normalized_text = _evidence_words(text)
+    normalized_phrase = _evidence_words(phrase)
+    return bool(
+        normalized_phrase
+        and f" {normalized_phrase} " in f" {normalized_text} "
+    )
+
+
+def _value_is_supported_as_vendor_offer(text, extracted_value):
+    words = set(_evidence_words(text).split())
+    has_buyer_context = bool(
+        words & {"buyer", "customer", "requirement", "required"}
+    )
+    offer_pattern = re.compile(
+        r"\b(?:vendor\s+)?(?:offer(?:ed)?|response|proposed)\b\s*[:\-]?",
+        re.I,
+    )
+    offer_matches = list(offer_pattern.finditer(str(text or "")))
+    if not has_buyer_context and not offer_matches:
+        return True
+
+    buyer_pattern = re.compile(
+        r"\b(?:buyer|customer|requirement|required)\b", re.I
+    )
+    for index, match in enumerate(offer_matches):
+        end = offer_matches[index + 1].start() if index + 1 < len(offer_matches) else len(str(text or ""))
+        next_buyer = buyer_pattern.search(str(text or ""), match.end(), end)
+        if next_buyer:
+            end = next_buyer.start()
+        if _contains_evidence_phrase(str(text or "")[match.end():end], extracted_value):
+            return True
+    return False
+
+
+def _field_label_matches(text, field_name):
+    field_tokens = _evidence_words(field_name).split()
+    meaningful_tokens = [
+        token for token in field_tokens if token not in _EVIDENCE_CONTEXT_TOKENS
+    ]
+    text_tokens = set(_evidence_words(text).split())
+    return bool(meaningful_tokens) and all(
+        token in text_tokens for token in meaningful_tokens
+    )
+
+
+def _is_table_identifier(text):
+    return bool(re.fullmatch(r"\s*T\s*\d+\s*", str(text or ""), re.I))
+
+
+def _is_truncated_evidence(text):
+    return "..." in str(text or "") or "…" in str(text or "")
+
+
+def _evidence_lines_for_page(document_text, page_number):
+    lines = str(document_text or "").splitlines()
+    if page_number is None:
+        return lines
+
+    page_marker = re.compile(r"^\s*\[\s*page\s+(\d+)\s*\]\s*$", re.I)
+    markers = [
+        (index, int(match.group(1)))
+        for index, line in enumerate(lines)
+        if (match := page_marker.match(line))
+    ]
+    matching = [index for index, page in markers if page == page_number]
+    if not matching:
+        return lines
+
+    start = matching[0]
+    end = next(
+        (index for index, _ in markers if index > start),
+        len(lines),
+    )
+    return lines[start:end]
+
+
+def _comparison_table_row_evidence(lines, row_index, field_name, extracted_value):
+    row = lines[row_index]
+    delimiter = "\t" if "\t" in row else "|" if "|" in row else None
+    if delimiter is None:
+        return None, False
+
+    row_cells = [cell.strip() for cell in row.split(delimiter)]
+    header_index = None
+    header_cells = None
+    for index in range(max(0, row_index - 8), row_index):
+        candidate = lines[index]
+        if delimiter not in candidate:
+            continue
+        cells = [cell.strip() for cell in candidate.split(delimiter)]
+        joined = _evidence_words(candidate)
+        has_buyer_column = any(
+            token in joined.split()
+            for token in ("buyer", "customer", "requirement", "required")
+        )
+        has_vendor_column = any(
+            token in joined.split()
+            for token in ("vendor", "offer", "offered", "response", "proposed")
+        )
+        if has_buyer_column and has_vendor_column:
+            header_index = index
+            header_cells = cells
+
+    row_has_field = _field_label_matches(row, field_name)
+    row_has_value = _contains_evidence_phrase(row, extracted_value)
+    if not row_has_field or not row_has_value:
+        return None, header_index is not None
+
+    if header_index is not None and header_cells:
+        offer_indexes = [
+            index for index, cell in enumerate(header_cells)
+            if set(_evidence_words(cell).split())
+            & {"vendor", "offer", "offered", "response", "proposed"}
+        ]
+        if offer_indexes:
+            matching_offer = any(
+                index < len(row_cells)
+                and _contains_evidence_phrase(row_cells[index], extracted_value)
+                for index in offer_indexes
+            )
+            if not matching_offer:
+                return None, True
+            return "\n".join((lines[header_index], row)), True
+
+    return row, header_index is not None
+
+
+def recover_field_evidence(
+    document_text: str,
+    field_name: str,
+    extracted_value: str | None,
+    existing_evidence_text: str | None,
+    page_number: int | None = None,
+) -> str | None:
+    """Find conservative source evidence for an extracted vendor field."""
+    if not extracted_value or not str(extracted_value).strip():
+        return None
+
+    existing = str(existing_evidence_text or "").strip()
+    if (
+        existing
+        and not _is_table_identifier(existing)
+        and not _is_truncated_evidence(existing)
+        and _field_label_matches(existing, field_name)
+        and _contains_evidence_phrase(existing, extracted_value)
+        and _value_is_supported_as_vendor_offer(existing, extracted_value)
+    ):
+        return existing
+
+    lines = _evidence_lines_for_page(document_text, page_number)
+    candidates = []
+
+    for index, line in enumerate(lines):
+        if _is_table_identifier(line):
+            continue
+
+        table_candidate, has_comparison_header = _comparison_table_row_evidence(
+            lines, index, field_name, extracted_value
+        )
+        if table_candidate:
+            if not _value_is_supported_as_vendor_offer(
+                table_candidate, extracted_value
+            ):
+                continue
+            if index > 0 and _is_table_identifier(lines[index - 1]):
+                table_candidate = f"{lines[index - 1]}\n{table_candidate}"
+            candidates.append(table_candidate)
+            continue
+
+        # Never fall back to a buyer-only value when a comparison table header
+        # identifies a separate vendor-offer column.
+        if has_comparison_header:
+            continue
+
+        if (
+            _field_label_matches(line, field_name)
+            and _contains_evidence_phrase(line, extracted_value)
+            and _value_is_supported_as_vendor_offer(line, extracted_value)
+        ):
+            candidates.append(line.strip())
+            continue
+
+        if not _field_label_matches(line, field_name):
+            continue
+
+        # Handle PDF table extraction that puts the field label and cells on
+        # adjacent lines. Stop before the next short, unqualified row label.
+        segment = [line]
+        for next_line in lines[index + 1:index + 7]:
+            words = _evidence_words(next_line).split()
+            first_cell = re.split(r"[|\t]", next_line, maxsplit=1)[0].strip()
+            if _is_table_identifier(next_line) or _is_table_identifier(first_cell):
+                break
+
+            row_label = re.split(r"[:|\t]", next_line, maxsplit=1)[0].strip()
+            row_label_words = set(_evidence_words(row_label).split())
+            is_context_label = bool(
+                row_label_words & _EVIDENCE_CONTEXT_TOKENS
+            )
+            current_field_words = set(_evidence_words(field_name).split())
+            is_next_field_label = bool(
+                row_label_words
+                and not row_label_words & current_field_words
+                and not is_context_label
+                and not re.search(r"\d", row_label)
+                and len(row_label_words) <= 5
+            )
+            if (
+                is_next_field_label
+                or (
+                    words
+                    and len(words) <= 4
+                    and not re.search(r"\d", next_line)
+                    and not set(words) & _EVIDENCE_CONTEXT_TOKENS
+                    and not _field_label_matches(next_line, field_name)
+                )
+            ):
+                break
+            segment.append(next_line)
+
+        segment_text = "\n".join(segment).strip()
+        if not _contains_evidence_phrase(segment_text, extracted_value):
+            continue
+        if not _value_is_supported_as_vendor_offer(segment_text, extracted_value):
+            continue
+
+        offer_lines = [
+            candidate_line for candidate_line in segment
+            if set(_evidence_words(candidate_line).split())
+            & {"vendor", "offer", "offered", "response", "proposed"}
+        ]
+        buyer_lines = [
+            candidate_line for candidate_line in segment
+            if set(_evidence_words(candidate_line).split())
+            & {"buyer", "customer", "requirement", "required"}
+        ]
+        if buyer_lines and not offer_lines:
+            continue
+        if offer_lines and not any(
+            _contains_evidence_phrase(candidate_line, extracted_value)
+            for candidate_line in offer_lines
+        ):
+            continue
+
+        if index > 0 and _is_table_identifier(lines[index - 1]):
+            segment_text = f"{lines[index - 1]}\n{segment_text}"
+        candidates.append(segment_text)
+
+    unique_candidates = list(dict.fromkeys(candidates))
+    return unique_candidates[0] if len(unique_candidates) == 1 else None
 
 
 def extract_vendor_data(
@@ -495,6 +760,19 @@ For every extracted field:
 - Use null if the page number cannot be identified reliably.
 - Assign confidence_score between 0 and 1.
 
+TABLE-BASED EVIDENCE RULES:
+
+- Evidence for a table value must include the field name, the relevant
+  source specification and the offered vendor value.
+- Never return standalone table identifiers such as T1, T2 or T3 as evidence.
+- For comparison tables, preserve the relevant complete row and enough column
+  heading/context to distinguish buyer requirements from vendor offers.
+- Prefer the value in the vendor offer/response column; do not use the buyer's
+  required value as evidence of the vendor's offer.
+- Do not fabricate a row, heading, field name, specification or vendor value.
+- If the relevant source row or offer cannot be identified unambiguously,
+  provide null evidence_text rather than guessing.
+
 Confidence guidance:
 
 0.95 - 1.00:
@@ -725,5 +1003,14 @@ DOCUMENT TO ANALYZE
     result = VendorDataExtractionResponse.model_validate(
         extracted_json
     )
+
+    for field in result.extracted_fields:
+        field.evidence_text = recover_field_evidence(
+            document_text=document_text,
+            field_name=field.field_name,
+            extracted_value=field.extracted_value,
+            existing_evidence_text=field.evidence_text,
+            page_number=field.page_number,
+        )
 
     return result
